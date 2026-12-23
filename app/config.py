@@ -20,6 +20,7 @@ class Settings(BaseModel):
     KNOWLEDGE_SOURCE_IDS: list[int] = []
     KNOWLEDGE_KEYWORDS: list[str] = []
     FORWARD_SOURCE_IDS: list[int] = []
+    FORWARD_ROUTE_MAP: dict[str, str] = {}
     TRADE_EXECUTION_SOURCE_IDS: list[int] = []
     ENABLE_TRADE_EXECUTION: bool = False
 
@@ -43,6 +44,7 @@ def load_settings() -> Settings:
     symbol_map_raw = os.getenv("SYMBOL_MAP", "{}")
     knowledge_sources_raw = os.getenv("KNOWLEDGE_SOURCE_IDS", "[]")
     forward_sources_raw = os.getenv("FORWARD_SOURCE_IDS", "[]")
+    forward_route_map_raw = os.getenv("FORWARD_ROUTE_MAP", "{}")
     trade_execution_sources_raw = os.getenv("TRADE_EXECUTION_SOURCE_IDS", "[]")
     knowledge_keywords_raw = os.getenv("KNOWLEDGE_KEYWORDS", "")
 
@@ -68,6 +70,16 @@ def load_settings() -> Settings:
             return []
 
     forward_source_ids = parse_chat_ids(forward_sources_raw)
+    try:
+        raw_route_map = json.loads(forward_route_map_raw)
+        forward_route_map = {
+            str(int(str(source_id).strip())): str(destination).strip()
+            for source_id, destination in raw_route_map.items()
+            if str(source_id).strip() and str(destination).strip()
+        }
+    except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
+        forward_route_map = {}
+
     trade_execution_source_ids = parse_chat_ids(trade_execution_sources_raw)
 
     knowledge_keywords = [
@@ -93,6 +105,7 @@ def load_settings() -> Settings:
         KNOWLEDGE_SOURCE_IDS=knowledge_source_ids,
         KNOWLEDGE_KEYWORDS=knowledge_keywords,
         FORWARD_SOURCE_IDS=forward_source_ids,
+        FORWARD_ROUTE_MAP=forward_route_map,
         TRADE_EXECUTION_SOURCE_IDS=trade_execution_source_ids,
         ENABLE_TRADE_EXECUTION=os.getenv("ENABLE_TRADE_EXECUTION", "false").strip().lower() == "true",
 
