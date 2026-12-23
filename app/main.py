@@ -85,12 +85,42 @@ async def forward_all_messages(event):
 
         # Copy the original text/media as a new message. This path never calls Binance.
         if event.message.photo or event.message.document:
-            await client.send_file(
-                to_id,
-                event.message.media,
-                caption=text or None,
-                formatting_entities=entities if text else None,
-            )
+            try:
+                await client.send_file(
+                    to_id,
+                    event.message.media,
+                    caption=text or None,
+                    formatting_entities=entities if text else None,
+                )
+            except Exception:
+                # Do not attempt to bypass Telegram content protection. Preserve the
+                # permitted text/caption as a separate new message when media copy fails.
+                log.exception(
+                    "MEDIA_COPY_FAILED source_id=%s message_id=%s destination_id=%s",
+                    event.chat_id,
+                    event.message.id,
+                    to_id,
+                )
+                if text:
+                    await client.send_message(
+                        to_id,
+                        text,
+                        formatting_entities=entities,
+                    )
+                    log.warning(
+                        "MEDIA_COPY_FALLBACK_TEXT_SENT source_id=%s message_id=%s destination_id=%s",
+                        event.chat_id,
+                        event.message.id,
+                        to_id,
+                    )
+                else:
+                    log.warning(
+                        "MEDIA_COPY_BLOCKED_OR_FAILED_NO_TEXT source_id=%s message_id=%s destination_id=%s",
+                        event.chat_id,
+                        event.message.id,
+                        to_id,
+                    )
+                    return
         elif text:
             await client.send_message(to_id, text, formatting_entities=entities)
         else:
