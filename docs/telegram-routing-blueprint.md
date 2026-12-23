@@ -28,6 +28,7 @@ Telethon copies incoming messages from explicitly allowlisted source chats into 
 - HISTORY_CLONE_MIN_DELAY_SECONDS / HISTORY_CLONE_MAX_DELAY_SECONDS: sequential outbound pacing window (defaults 2–4 seconds). This is conservative pacing, not a way to evade Telegram limits.
 - HISTORY_CLONE_DB_PATH: persistent SQLite checkpoint database (default `/data/history_clone.sqlite3`).
 - HISTORY_CLONE_DRY_RUN: inspect history without sending or advancing checkpoints.
+- During a real backfill, live NewMessage events from mapped backfill sources are persisted in SQLite and held until every configured history snapshot is complete. The queue is then drained chronologically before realtime forwarding is released. A failed history/queue send keeps the source buffered and retries from durable checkpoints.
 
 Deployment value for the two supplied sources (set in the VPS `.env`, not committed as a live secret/config file):
 
@@ -51,7 +52,7 @@ ENABLE_TRADE_EXECUTION=false
 TRADE_EXECUTION_SOURCE_IDS=
 ```
 
-Run once with `HISTORY_CLONE_DRY_RUN=true` to inspect the workload. Then set it to false and restart the service to start the backfill. The worker captures a latest-message boundary per source, copies oldest-to-newest, stores a SQLite checkpoint after each processed message, and resumes after restart. Keep the existing `./data:/data` volume so the checkpoint survives container replacement. After the backfill completes, set `ENABLE_HISTORY_CLONE=false`; realtime allowlisted copying remains separate.
+Run once with `HISTORY_CLONE_DRY_RUN=true` to inspect the workload. Then set it to false and restart the service to start the backfill. The worker captures a latest-message boundary per source, copies oldest-to-newest, stores a SQLite checkpoint after each processed message, and resumes after restart. While backfill is active, realtime messages are queued in the same SQLite database; after all source histories complete, queued messages are drained by Telegram message date before direct realtime forwarding resumes. Keep the existing `./data:/data` volume so both checkpoints and the live queue survive container replacement. After the backfill completes, set `ENABLE_HISTORY_CLONE=false`; realtime allowlisted copying remains separate.
 
 ## 4. Copy behavior
 - Text messages are copied with their Telegram formatting entities.
@@ -76,6 +77,9 @@ Run once with `HISTORY_CLONE_DRY_RUN=true` to inspect the workload. Then set it 
 - [ ] History clone is disabled by default.
 - [ ] Dry run performs no sends and does not advance checkpoints.
 - [ ] Backfill reads oldest-to-newest up to a captured latest-message boundary.
+- [ ] Realtime messages from mapped backfill sources are persisted while backfill is active.
+- [ ] Queued realtime messages are drained chronologically before direct forwarding is released.
+- [ ] A failed queue item remains pending and blocks newer realtime sends until retry succeeds or the message is resolved.
 - [ ] Restart resumes from the persistent per-source checkpoint.
 - [ ] Telegram FloodWait is respected; no rapid retry loop.
 - [ ] History clone has no Binance execution calls.

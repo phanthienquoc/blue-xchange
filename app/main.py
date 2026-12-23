@@ -14,6 +14,9 @@ log = setup_logger(settings.LOG_LEVEL)
 
 client = TelegramClient(settings.TG_SESSION, settings.TG_API_ID, settings.TG_API_HASH)
 
+# Set during startup when ordered history backfill is enabled.
+history_clone = None
+
 binance = BinanceFutures(
     api_key=settings.BINANCE_API_KEY,
     api_secret=settings.BINANCE_API_SECRET,
@@ -34,6 +37,20 @@ async def forward_all_messages(event):
     """Copy messages only from explicitly allowlisted source chats."""
     allowed_source_ids = set(settings.FORWARD_SOURCE_IDS or [])
     if not allowed_source_ids or event.chat_id not in allowed_source_ids:
+        return
+
+    # During historical backfill, persist live message IDs and replay them only
+    # after the older history has been copied. This prevents new posts overtaking
+    # the backfill in the destination.
+    if history_clone and history_clone.should_buffer(event.chat_id):
+        try:
+            history_clone.enqueue_live_event(event)
+        except Exception:
+            log.exception(
+                "LIVE_MESSAGE_QUEUE_FAILED source_id=%s message_id=%s; message was not sent out of order",
+                event.chat_id,
+                getattr(event.message, "id", None),
+            )
         return
 
     try:
@@ -299,13 +316,20 @@ async def on_new_message(event):
             await notify_chats(f"⚠️ *SL Failed*\nError: `{e}`")
 
 async def run_telethon():
+    global history_clone
+    # Open the durable queue before connecting: event handlers are already
+    # registered and must never forward a new message ahead of the backfill.
+    if settings.ENABLE_HISTORY_CLONE:
+        history_clone = HistoryClone(client, settings, log)
     await client.start()
     me = await client.get_me()
     log.info(f"Telethon signed in as: {me.first_name} (@{me.username})")
-    await notify_startup_targets()
     if settings.ENABLE_HISTORY_CLONE:
-        log.info("Starting one-time resumable Telegram history clone...")
-        await HistoryClone(client, settings, log).run()
+        log.info("Starting ordered history backfill; live messages will be queued...")
+        await history_clone.run()
+    # Keep startup notices out of the destination until the historical and
+    # queued source messages have been copied in order.
+    await notify_startup_targets()
     log.info("Listening for allowlisted Telegram sources...")
         
     await client.run_until_disconnected()
