@@ -130,68 +130,120 @@ class HistoryClone:
 
         if not source_ids:
             self.log.warning("History clone enabled but HISTORY_CLONE_SOURCE_IDS is empty")
+            self.db.close()
             return
 
         try:
             for source_id in source_ids:
                 destination_raw = route_map.get(str(source_id))
                 if not destination_raw:
-                    self.log.warning("History clone source=%s has no explicit destination; skipping", source_id)
+                    self.log.warning(
+                        "History clone source=%s has no explicit destination; skipping",
+                        source_id,
+                    )
                     continue
                 destination_id = int(destination_raw)
                 last_id = self._last_id(source_id)
-                latest = await self.client.get_messages(source_id, limit=1)
+                latest = await self._send_with_flood_wait(
+                    lambda: self.client.get_messages(source_id, limit=1)
+                )
                 snapshot_max_id = latest[0].id if latest else 0
                 if snapshot_max_id <= last_id:
-                    self.log.info("History already up to date source=%s last_id=%s", source_id, last_id)
+                    self.log.info(
+                        "History already up to date source=%s last_id=%s",
+                        source_id, last_id,
+                    )
                     continue
 
                 self.log.info(
                     "History clone started source=%s destination=%s after_id=%s through_id=%s dry_run=%s",
                     source_id, destination_id, last_id, snapshot_max_id, dry_run,
                 )
-                copied = 0
-                async for message in self.client.iter_messages(
-                    source_id,
-                    reverse=True,
-                    min_id=last_id,
-                    max_id=snapshot_max_id + 1,
-                ):
-                    if message.id <= last_id:
-                        continue
-                    if dry_run:
-                        copied += 1
-                        continue
+                processed = 0
+                paused = False
 
+                # If Telegram rate-limits history reads, wait for its exact
+                # FloodWait interval and resume from the durable checkpoint.
+                while last_id < snapshot_max_id:
                     try:
-                        status, sent = await self._copy_message(message, destination_id)
-                    except FloodWaitError:
-                        raise
-                    except Exception as exc:
-                        self.log.exception(
-                            "History clone stopped at source=%s message=%s; will resume from checkpoint",
-                            source_id, message.id,
+                        async for message in self.client.iter_messages(
+                            source_id,
+                            reverse=True,
+                            min_id=last_id,
+                            max_id=snapshot_max_id + 1,
+                        ):
+                            if message.id <= last_id:
+                                continue
+                            if dry_run:
+                                processed += 1
+                                continue
+
+                            try:
+                                status, sent = await self._copy_message(message, destination_id)
+                            except Exception:
+                                self.log.exception(
+                                    "History clone paused at source=%s message=%s; resume from checkpoint",
+                                    source_id, message.id,
+                                )
+                                paused = True
+                                break
+
+                            sent_id = None
+                            if sent is not None:
+                                sent_id = (
+                                    sent[0].id if isinstance(sent, list) and sent
+                                    else getattr(sent, "id", None)
+                                )
+                            self._record(
+                                source_id,
+                                message.id,
+                                destination_id,
+                                status,
+                                destination_message_id=sent_id,
+                            )
+                            last_id = message.id
+                            processed += 1
+                            self.log.info(
+                                "History item source=%s message=%s status=%s destination=%s",
+                                source_id, message.id, status, destination_id,
+                            )
+                            if max_delay > 0:
+                                await asyncio.sleep(random.uniform(min_delay, max_delay))
+
+                        if paused or dry_run:
+                            break
+                        # Iterator reached the captured high-water mark.
+                        break
+                    except FloodWaitError as exc:
+                        wait_seconds = max(1, int(exc.seconds)) + 1
+                        self.log.warning(
+                            "Telegram FloodWait while reading history source=%s; pausing %s seconds",
+                            source_id, wait_seconds,
                         )
+                        await asyncio.sleep(wait_seconds)
+                        last_id = self._last_id(source_id)
+                    except Exception:
+                        self.log.exception(
+                            "History read failed source=%s; source will resume on next start",
+                            source_id,
+                        )
+                        paused = True
                         break
 
-                    sent_id = None
-                    if sent is not None:
-                        sent_id = sent.id if isinstance(sent, list) else getattr(sent, "id", None)
-                    self._record(
-                        source_id, message.id, destination_id, status,
-                        destination_message_id=sent_id,
+                if paused:
+                    self.log.warning(
+                        "History clone paused source=%s processed_this_run=%s checkpoint=%s",
+                        source_id, processed, self._last_id(source_id),
                     )
-                    copied += 1
+                elif dry_run:
                     self.log.info(
-                        "History item source=%s message=%s status=%s destination=%s",
-                        source_id, message.id, status, destination_id,
+                        "History dry run complete source=%s messages_seen=%s; nothing was sent",
+                        source_id, processed,
                     )
-                    if max_delay > 0:
-                        await asyncio.sleep(random.uniform(min_delay, max_delay))
-
-                self.log.info(
-                    "History clone source complete source=%s processed=%s snapshot_max_id=%s",
-                    source_id, copied, snapshot_max_id,
-                )
+                else:
+                    self.log.info(
+                        "History clone source complete source=%s processed_this_run=%s checkpoint=%s snapshot_max_id=%s",
+                        source_id, processed, self._last_id(source_id), snapshot_max_id,
+                    )
         finally:
             self.db.close()
