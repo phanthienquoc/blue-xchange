@@ -11,7 +11,7 @@ Telethon copies incoming messages from explicitly allowlisted source chats into 
 - Never put secrets in source control. Configure environment variables in the deployment secret store or .env.
 
 ## 3. Configuration
-- FORWARD_SOURCE_IDS: allowed source chat/channel IDs (JSON list or comma-separated); required for forwarding.
+- FORWARD_SOURCE_IDS: allowed source chat/channel IDs (JSON list or comma-separated); required for forwarding. Current intended sources: Hội Quán Đốc Tờ Hoè (`-1001404005753`) and TheBlueForexBoss (`1685845137`). Verify the second value against Telethon's actual `event.chat_id` before enabling production forwarding; Telegram channel IDs may be represented with the `-100` prefix.
 - TRADING_TARGET_ID: destination for messages from TRADING_SOURCE_ID or messages parsed as trading signals.
 - KNOWLEDGE_TARGET_ID: destination for configured knowledge sources/keywords.
 - GENERAL_FORWARD_ID: destination for other allowlisted sources.
@@ -20,6 +20,14 @@ Telethon copies incoming messages from explicitly allowlisted source chats into 
 - KNOWLEDGE_KEYWORDS: optional keywords used only to classify already-allowlisted messages.
 - ENABLE_TRADE_EXECUTION: explicit opt-in; defaults to false.
 - TRADE_EXECUTION_SOURCE_IDS: separate allowlist for Binance signal execution. No fallback to admin IDs or hard-coded chat IDs.
+
+Deployment value for the two supplied sources (set in the VPS `.env`, not committed as a live secret/config file):
+
+```dotenv
+FORWARD_SOURCE_IDS=-1001404005753,1685845137
+ENABLE_TRADE_EXECUTION=false
+TRADE_EXECUTION_SOURCE_IDS=
+```
 
 ## 4. Copy behavior
 - Text messages are copied with their Telegram formatting entities.
