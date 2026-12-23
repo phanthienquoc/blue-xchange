@@ -11,10 +11,11 @@ Telethon copies incoming messages from explicitly allowlisted source chats into 
 - Never put secrets in source control. Configure environment variables in the deployment secret store or .env.
 
 ## 3. Configuration
-- FORWARD_SOURCE_IDS: allowed source chat/channel IDs (JSON list or comma-separated); required for forwarding. Current intended sources: Hội Quán Đốc Tờ Hoè (`-1001404005753`) and TheBlueForexBoss (`-1001685845137`)
+- FORWARD_SOURCE_IDS: allowed source chat/channel IDs (JSON list or comma-separated); required for forwarding. Current intended sources include Hội Quán Đốc Tờ Hoè (`-1001404005753`), TheBlueForexBoss (`-1001685845137`), DoctorHoe (`-1006039624931`), and XAU Trading Signal (`-1006047570088`).
 - DoctorHoe (`@mrqdoctorlearning`, `-1006039624931`)
 - XAU Trading Signal (`@mrQTradingHub`, `-1006047570088`). Both values are supplied in Telegram's channel ID format; verify against Telethon's `event.chat_id` in the running account before production enablement.
-- TRADING_TARGET_ID: destination for messages from TRADING_SOURCE_ID or messages parsed as trading signals.
+- FORWARD_ROUTE_MAP: optional JSON object mapping source chat ID strings to destination chat IDs. Explicit mappings take precedence over legacy route classification.
+- TRADING_TARGET_ID: legacy destination for messages from TRADING_SOURCE_ID or messages parsed as trading signals.
 - KNOWLEDGE_TARGET_ID: destination for configured knowledge sources/keywords.
 - GENERAL_FORWARD_ID: destination for other allowlisted sources.
 - TRADING_SOURCE_ID: optional source routed to the trading destination.
@@ -44,7 +45,7 @@ TRADE_EXECUTION_SOURCE_IDS=
 4. Route remaining allowlisted messages to GENERAL_FORWARD_ID.
 5. If the selected destination is unset, skip and log; never fall through to another destination.
 
-## 6. Validation checklist
+## 7. Validation checklist
 - [ ] Empty forwarding allowlist disables forwarding.
 - [ ] Non-allowlisted chat messages are ignored.
 - [ ] Allowlisted text is copied with formatting.
