@@ -317,17 +317,19 @@ async def on_new_message(event):
 
 async def run_telethon():
     global history_clone
-    await client.start()
-    # Create the durable live queue immediately after connecting, before any
-    # further await, so messages arriving during startup cannot overtake history.
+    # Open the durable queue before connecting: event handlers are already
+    # registered and must never forward a new message ahead of the backfill.
     if settings.ENABLE_HISTORY_CLONE:
         history_clone = HistoryClone(client, settings, log)
+    await client.start()
     me = await client.get_me()
     log.info(f"Telethon signed in as: {me.first_name} (@{me.username})")
-    await notify_startup_targets()
     if settings.ENABLE_HISTORY_CLONE:
         log.info("Starting ordered history backfill; live messages will be queued...")
         await history_clone.run()
+    # Keep startup notices out of the destination until the historical and
+    # queued source messages have been copied in order.
+    await notify_startup_targets()
     log.info("Listening for allowlisted Telegram sources...")
         
     await client.run_until_disconnected()
