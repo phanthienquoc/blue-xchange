@@ -39,6 +39,16 @@ async def forward_all_messages(event):
         text = event.raw_text or ""
         sig = parse_signal(text)
 
+        # Explicit source-to-destination routes take precedence over legacy classification.
+        route_map = settings.FORWARD_ROUTE_MAP or {}
+        mapped_target = route_map.get(str(event.chat_id))
+        if mapped_target:
+            target_id = mapped_target
+            route = "explicit-map"
+        else:
+            target_id = None
+            route = ""
+
         knowledge_ids = set(settings.KNOWLEDGE_SOURCE_IDS or [])
         knowledge_keywords = settings.KNOWLEDGE_KEYWORDS or []
         lower_text = text.lower()
@@ -51,15 +61,16 @@ async def forward_all_messages(event):
             except (TypeError, ValueError):
                 log.warning("Ignoring invalid TRADING_SOURCE_ID configuration")
 
-        if is_trading_source or sig:
-            target_id = settings.TRADING_TARGET_ID
-            route = "trading"
-        elif event.chat_id in knowledge_ids or is_knowledge_keyword:
-            target_id = settings.KNOWLEDGE_TARGET_ID
-            route = "knowledge"
-        else:
-            target_id = settings.GENERAL_FORWARD_ID
-            route = "general"
+        if not target_id:
+            if is_trading_source or sig:
+                target_id = settings.TRADING_TARGET_ID
+                route = "trading"
+            elif event.chat_id in knowledge_ids or is_knowledge_keyword:
+                target_id = settings.KNOWLEDGE_TARGET_ID
+                route = "knowledge"
+            else:
+                target_id = settings.GENERAL_FORWARD_ID
+                route = "general"
 
         if not target_id:
             log.warning(
