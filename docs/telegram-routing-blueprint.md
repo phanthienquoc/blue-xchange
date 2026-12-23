@@ -34,7 +34,10 @@ TRADE_EXECUTION_SOURCE_IDS=
 
 ## 4. Copy behavior
 - Text messages are copied with their Telegram formatting entities.
-- Photos and documents are copied with their caption and formatting entities.
+- Photos and documents are copied as new uploads with their caption and formatting entities when Telegram permits media retrieval.
+- If media upload fails (including possible Telegram content-protection restrictions), the handler does not attempt to bypass protection. If the original message has text/caption, it sends that text as a separate new message and logs `MEDIA_COPY_FAILED` plus `MEDIA_COPY_FALLBACK_TEXT_SENT`.
+- If media upload fails and there is no text/caption, it logs `MEDIA_COPY_BLOCKED_OR_FAILED_NO_TEXT` and skips the message.
+- These logs indicate a media-copy failure, not definitive proof that content protection caused it.
 - Unsupported or empty service messages are skipped and logged.
 - Album messages are currently processed as individual messages; grouped-album preservation is not implemented.
 
@@ -45,7 +48,7 @@ TRADE_EXECUTION_SOURCE_IDS=
 4. Route remaining allowlisted messages to GENERAL_FORWARD_ID.
 5. If the selected destination is unset, skip and log; never fall through to another destination.
 
-## 7. Validation checklist
+## 6. Validation checklist
 - [ ] Empty forwarding allowlist disables forwarding.
 - [ ] Non-allowlisted chat messages are ignored.
 - [ ] Allowlisted text is copied with formatting.
