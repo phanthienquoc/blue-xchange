@@ -148,7 +148,7 @@ async def notify_startup_targets():
         except Exception as e:
             log.error(f"Failed to send startup notification to {target_str}: {e}")
 
-@client.on(events.NewMessage())
+@client.on(events.NewMessage(incoming=True))
 async def on_new_message(event):
     """Execute trading signals only when explicitly enabled and source-allowlisted."""
     if not settings.ENABLE_TRADE_EXECUTION:
@@ -261,7 +261,7 @@ async def run_telethon():
     me = await client.get_me()
     log.info(f"Telethon signed in as: {me.first_name} (@{me.username})")
     await notify_startup_targets()
-    log.info("Listening for signals from ALL joined chats...")
+    log.info("Listening for allowlisted Telegram sources...")
         
     await client.run_until_disconnected()
 
