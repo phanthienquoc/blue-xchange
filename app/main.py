@@ -28,81 +28,81 @@ def calc_qty(usdt: float, leverage: int, entry_price: float) -> float:
     notional = usdt * leverage
     return notional / entry_price
 
-@client.on(events.NewMessage())
+@client.on(events.NewMessage(incoming=True))
 async def forward_all_messages(event):
-    """Route all incoming messages to trading/knowledge/general destinations."""
-    k_target = getattr(settings, "KNOWLEDGE_TARGET_ID", None)
-    t_target = getattr(settings, "TRADING_TARGET_ID", None)
-    gen_target = getattr(settings, "GENERAL_FORWARD_ID", None)
-    trading_source_id = getattr(settings, "TRADING_SOURCE_ID", None)
+    """Copy messages only from explicitly allowlisted source chats."""
+    allowed_source_ids = set(settings.FORWARD_SOURCE_IDS or [])
+    if not allowed_source_ids or event.chat_id not in allowed_source_ids:
+        return
 
     try:
-        text = event.message.text or ""
+        text = event.raw_text or ""
         sig = parse_signal(text)
 
-        knowledge_ids = set(getattr(settings, "KNOWLEDGE_SOURCE_IDS", []) or [])
-        knowledge_keywords = getattr(settings, "KNOWLEDGE_KEYWORDS", []) or []
+        knowledge_ids = set(settings.KNOWLEDGE_SOURCE_IDS or [])
+        knowledge_keywords = settings.KNOWLEDGE_KEYWORDS or []
         lower_text = text.lower()
         is_knowledge_keyword = any(kw in lower_text for kw in knowledge_keywords)
-        is_trading_source = False
-        if trading_source_id:
-            source_str = str(trading_source_id).strip()
-            if source_str.replace("-", "").isdigit():
-                is_trading_source = event.chat_id == int(source_str)
 
-        if is_trading_source:
-            target_id = t_target
-            tag = "📈 **TRADING SOURCE**"
-        elif sig:
-            target_id = t_target
-            tag = "🚀 **TRADING SIGNAL**"
+        is_trading_source = False
+        if settings.TRADING_SOURCE_ID:
+            try:
+                is_trading_source = event.chat_id == int(str(settings.TRADING_SOURCE_ID).strip())
+            except (TypeError, ValueError):
+                log.warning("Ignoring invalid TRADING_SOURCE_ID configuration")
+
+        if is_trading_source or sig:
+            target_id = settings.TRADING_TARGET_ID
+            route = "trading"
         elif event.chat_id in knowledge_ids or is_knowledge_keyword:
-            target_id = k_target
-            tag = "📚 **KNOWLEDGE SOURCE**"
+            target_id = settings.KNOWLEDGE_TARGET_ID
+            route = "knowledge"
         else:
-            target_id = gen_target
-            tag = "📥 **GENERAL ARCHIVE**"
+            target_id = settings.GENERAL_FORWARD_ID
+            route = "general"
 
         if not target_id:
+            log.warning(
+                "Forward skipped: no destination configured for route=%s source_id=%s",
+                route,
+                event.chat_id,
+            )
             return
-
-        chat = await event.get_chat()
-        chat_title = (
-            chat.title
-            if hasattr(chat, "title") and chat.title
-            else (getattr(chat, "first_name", None) or "Private Chat")
-        )
-
-        header = (
-            f"{tag}\n"
-            f"• **Nguồn:** `{chat_title}`\n"
-            f"• **Lúc:** `{datetime.now().strftime('%H:%M:%S %d/%m/%Y')}`\n"
-            "---"
-        )
-        # full_content = f"{header}\n\n{text}".strip()
-        full_content = f"{text}".strip()
-
 
         to_id = int(str(target_id).strip())
         entities = event.message.entities or None
 
-        if event.message.media:
+        # Copy the original text/media as a new message. This path never calls Binance.
+        if event.message.photo or event.message.document:
             await client.send_file(
                 to_id,
                 event.message.media,
-                caption=full_content,
-                formatting_entities=entities,
+                caption=text or None,
+                formatting_entities=entities if text else None,
             )
+        elif text:
+            await client.send_message(to_id, text, formatting_entities=entities)
         else:
-            await client.send_message(
-                to_id,
-                full_content,
-                formatting_entities=entities,
+            log.info(
+                "Forward skipped: unsupported/empty message source_id=%s message_id=%s",
+                event.chat_id,
+                event.message.id,
             )
+            return
 
-        log.info(f"✅ Routed to {target_id} from {chat_title}")
-    except Exception as e:
-        log.error(f"❌ Error in forward_all_messages: {e}")
+        log.info(
+            "Copied Telegram message source_id=%s message_id=%s destination_id=%s route=%s",
+            event.chat_id,
+            event.message.id,
+            to_id,
+            route,
+        )
+    except Exception:
+        log.exception(
+            "Telegram copy failed source_id=%s message_id=%s",
+            event.chat_id,
+            getattr(event.message, "id", None),
+        )
 
 async def notify_chats(message: str):
     """Send message to TG_ADMIN_CHAT_ID and TG_ORDER_CHAT_ID"""
@@ -150,33 +150,12 @@ async def notify_startup_targets():
 
 @client.on(events.NewMessage())
 async def on_new_message(event):
-    """Process trading signals from configured listen chat for notification and execution"""
-    DEFAULT_LISTEN_CHAT_ID = 1685845137
+    """Execute trading signals only when explicitly enabled and source-allowlisted."""
+    if not settings.ENABLE_TRADE_EXECUTION:
+        return
 
-    allowed_chat_ids = set()
-
-    # 1. Configured trading source ID (fallback to listen ID, then default)
-    listen_id = getattr(settings, "TRADING_SOURCE_ID", None) or getattr(settings, "TG_LISTEN_CHAT_ID", None)
-    if listen_id in (None, "", 0, ""):
-        listen_id = DEFAULT_LISTEN_CHAT_ID
-    
-    try:
-        listen_id_str = str(listen_id).strip()
-        if listen_id_str.replace("-", "").isdigit():
-            allowed_chat_ids.add(int(listen_id_str))
-    except Exception as e:
-        log.error(f"Error parsing listen_id: {e}")
-
-    # 2. Admin ID (always allowed to send signals)
-    if settings.TG_ADMIN_CHAT_ID:
-        try:
-            admin_id_str = str(settings.TG_ADMIN_CHAT_ID).strip()
-            if admin_id_str.replace("-", "").isdigit():
-                allowed_chat_ids.add(int(admin_id_str))
-        except Exception as e:
-            log.error(f"Error parsing admin_id: {e}")
-
-    if event.chat_id not in allowed_chat_ids:
+    allowed_trade_source_ids = set(settings.TRADE_EXECUTION_SOURCE_IDS or [])
+    if not allowed_trade_source_ids or event.chat_id not in allowed_trade_source_ids:
         return
 
 
