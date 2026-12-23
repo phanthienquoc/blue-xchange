@@ -297,7 +297,18 @@ class HistoryClone:
                    LIMIT 1"""
             ).fetchone()
             if row is None:
-                return True
+                # Allow already-dispatched Telegram update callbacks to persist
+                # their IDs before the final handoff to direct live forwarding.
+                await asyncio.sleep(2)
+                row = self.db.execute(
+                    """SELECT source_chat_id, source_message_id
+                       FROM pending_live_messages
+                       WHERE status='pending'
+                       ORDER BY message_date ASC, source_chat_id ASC, source_message_id ASC
+                       LIMIT 1"""
+                ).fetchone()
+                if row is None:
+                    return True
 
             source_id, message_id = int(row[0]), int(row[1])
             destination_raw = self.route_map.get(str(source_id))
