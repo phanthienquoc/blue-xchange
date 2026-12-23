@@ -7,6 +7,7 @@ from app.logger import setup_logger
 from app.parser import parse_signal
 from app.binance_client import BinanceFutures
 from app.bot_server import build_bot_app
+from app.history_clone import HistoryClone
 
 settings = load_settings()
 log = setup_logger(settings.LOG_LEVEL)
@@ -302,6 +303,9 @@ async def run_telethon():
     me = await client.get_me()
     log.info(f"Telethon signed in as: {me.first_name} (@{me.username})")
     await notify_startup_targets()
+    if settings.ENABLE_HISTORY_CLONE:
+        log.info("Starting one-time resumable Telegram history clone...")
+        await HistoryClone(client, settings, log).run()
     log.info("Listening for allowlisted Telegram sources...")
         
     await client.run_until_disconnected()
