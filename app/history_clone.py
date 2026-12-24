@@ -362,8 +362,9 @@ class HistoryClone:
                    FROM pending_live_messages
                    WHERE status='pending' AND source_chat_id=?
                    ORDER BY message_date ASC, source_message_id ASC
-                   LIMIT 1"""
-            , (source_id,)).fetchone()
+                   LIMIT 1""",
+                (source_id,),
+            ).fetchone()
             if row is None:
                 # Allow already-dispatched Telegram update callbacks to persist
                 # their IDs before the final handoff to direct live forwarding.
@@ -371,10 +372,11 @@ class HistoryClone:
                 row = self.db.execute(
                     """SELECT source_chat_id, source_message_id
                        FROM pending_live_messages
-                       WHERE status='pending'
-                       ORDER BY message_date ASC, source_chat_id ASC, source_message_id ASC
-                       LIMIT 1"""
-                , (source_id,)).fetchone()
+                       WHERE status='pending' AND source_chat_id=?
+                       ORDER BY message_date ASC, source_message_id ASC
+                       LIMIT 1""",
+                    (source_id,),
+                ).fetchone()
                 if row is None:
                     return True
 
