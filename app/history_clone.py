@@ -52,6 +52,16 @@ class HistoryClone:
                 PRIMARY KEY (source_chat_id, source_message_id)
             )"""
         )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS clone_source_state (
+                source_chat_id INTEGER PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'RUNNING',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                next_retry_at REAL NOT NULL DEFAULT 0,
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            )"""
+        )
         self.db.commit()
 
         self.route_map = settings.FORWARD_ROUTE_MAP or {}
@@ -176,115 +186,166 @@ class HistoryClone:
 
         return "skipped_empty_or_service", None
 
-    async def _run_history_pass(self) -> bool:
-        """Copy a stable oldest-to-newest snapshot for every mapped source."""
-        all_complete = True
+    def _source_state(self, source_id: int):
+        return self.db.execute(
+            """SELECT status, retry_count, next_retry_at
+               FROM clone_source_state WHERE source_chat_id=?""",
+            (source_id,),
+        ).fetchone()
 
+    def _set_source_state(
+        self, source_id: int, status: str, *, retry_count: int = 0,
+        next_retry_at: float = 0, error: str | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self.db.execute(
+            """INSERT INTO clone_source_state
+               (source_chat_id, status, retry_count, next_retry_at, last_error, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(source_chat_id) DO UPDATE SET
+                 status=excluded.status,
+                 retry_count=excluded.retry_count,
+                 next_retry_at=excluded.next_retry_at,
+                 last_error=excluded.last_error,
+                 updated_at=excluded.updated_at""",
+            (source_id, status, retry_count, next_retry_at, error, now),
+        )
+        self.db.commit()
+        self.log.info(
+            "HISTORY_SOURCE_STATUS source=%s status=%s retry_count=%s next_retry_at=%.3f error=%s",
+            source_id, status, retry_count, next_retry_at, error or "-",
+        )
+
+    @staticmethod
+    def _history_retry_delay(retry_count: int) -> float:
+        # Capped exponential backoff with +/-20% jitter. This bounds retry
+        # pressure without permanently abandoning a source after transient RPC errors.
+        base = min(300.0, 5.0 * (2 ** min(max(retry_count - 1, 0), 6)))
+        return max(1.0, base * random.uniform(0.8, 1.2))
+
+    async def _run_source_history(self, source_id: int, destination_id: int) -> bool:
+        state = self._source_state(source_id)
+        if state and state[0] == "COMPLETED":
+            return True
+
+        now_ts = datetime.now(timezone.utc).timestamp()
+        retry_count = int(state[1]) if state else 0
+        next_retry_at = float(state[2]) if state else 0.0
+        if state and state[0] == "RETRYING" and next_retry_at > now_ts:
+            return False
+
+        self._set_source_state(source_id, "RUNNING", retry_count=retry_count)
+        last_id = self._last_id(source_id)
+        try:
+            # GetHistoryRequest failures can occur both here and while the
+            # iter_messages async generator is being consumed. Both are caught
+            # below and retried from the durable checkpoint.
+            latest = await self.client.get_messages(source_id, limit=1)
+            snapshot_max_id = latest[0].id if latest else 0
+            if snapshot_max_id <= last_id:
+                self._set_source_state(source_id, "COMPLETED")
+                self.log.info(
+                    "History already up to date source=%s last_id=%s",
+                    source_id, last_id,
+                )
+                return True
+
+            self.log.info(
+                "History clone started source=%s destination=%s after_id=%s through_id=%s dry_run=%s",
+                source_id, destination_id, last_id, snapshot_max_id, self.dry_run,
+            )
+            processed = 0
+            async for message in self.client.iter_messages(
+                source_id,
+                reverse=True,
+                min_id=last_id,
+                max_id=snapshot_max_id + 1,
+            ):
+                if message.id <= last_id:
+                    continue
+
+                if self.dry_run:
+                    processed += 1
+                    continue
+
+                status, sent = await self._copy_message(message, destination_id)
+                sent_id = None
+                if sent is not None:
+                    sent_id = (
+                        sent[0].id if isinstance(sent, list) and sent
+                        else getattr(sent, "id", None)
+                    )
+                self._record(
+                    source_id, message.id, destination_id, status,
+                    destination_message_id=sent_id,
+                )
+                last_id = message.id
+                processed += 1
+                self.log.info(
+                    "History item source=%s message=%s status=%s destination=%s",
+                    source_id, message.id, status, destination_id,
+                )
+                if self.max_delay > 0:
+                    await asyncio.sleep(random.uniform(self.min_delay, self.max_delay))
+
+            if self.dry_run:
+                self._set_source_state(source_id, "COMPLETED")
+                self.log.info(
+                    "History dry run complete source=%s messages_seen=%s; nothing was sent",
+                    source_id, processed,
+                )
+            else:
+                self._set_source_state(source_id, "COMPLETED")
+                self.log.info(
+                    "History clone source snapshot complete source=%s processed=%s checkpoint=%s snapshot_max_id=%s",
+                    source_id, processed, self._last_id(source_id), snapshot_max_id,
+                )
+            return True
+        except FloodWaitError as exc:
+            retry_count += 1
+            wait_seconds = max(1.0, float(exc.seconds) + 1.0)
+            retry_at = datetime.now(timezone.utc).timestamp() + wait_seconds
+            self._set_source_state(
+                source_id, "RETRYING", retry_count=retry_count,
+                next_retry_at=retry_at, error=f"FloodWait:{exc.seconds}",
+            )
+            self.log.warning(
+                "Telegram FloodWait source=%s; retry scheduled in %.1fs; checkpoint=%s",
+                source_id, wait_seconds, self._last_id(source_id),
+            )
+            return False
+        except Exception as exc:
+            retry_count += 1
+            wait_seconds = self._history_retry_delay(retry_count)
+            retry_at = datetime.now(timezone.utc).timestamp() + wait_seconds
+            self._set_source_state(
+                source_id, "RETRYING", retry_count=retry_count,
+                next_retry_at=retry_at,
+                error=f"{type(exc).__name__}: {str(exc)[:300]}",
+            )
+            self.log.exception(
+                "History read failed source=%s; retry_in=%.1fs checkpoint=%s; other sources continue",
+                source_id, wait_seconds, self._last_id(source_id),
+            )
+            return False
+
+    async def _run_history_pass(self) -> bool:
+        """Advance each source independently; one RPC failure never aborts others."""
+        all_complete = True
         for source_id in self.source_ids:
             destination_raw = self.route_map.get(str(source_id))
             if not destination_raw:
-                self.log.warning(
-                    "History clone source=%s has no explicit destination; skipping",
-                    source_id,
-                )
+                self._set_source_state(source_id, "PAUSED", error="No explicit destination route")
                 continue
-
-            destination_id = int(destination_raw)
-            last_id = self._last_id(source_id)
-
-            try:
-                latest = await self._send_with_flood_wait(
-                    lambda: self.client.get_messages(source_id, limit=1)
-                )
-                snapshot_max_id = latest[0].id if latest else 0
-                if snapshot_max_id <= last_id:
-                    self.log.info(
-                        "History already up to date source=%s last_id=%s",
-                        source_id, last_id,
-                    )
-                    continue
-
-                self.log.info(
-                    "History clone started source=%s destination=%s after_id=%s through_id=%s dry_run=%s",
-                    source_id, destination_id, last_id, snapshot_max_id, self.dry_run,
-                )
-                processed = 0
-                paused = False
-
-                async for message in self.client.iter_messages(
-                    source_id,
-                    reverse=True,
-                    min_id=last_id,
-                    max_id=snapshot_max_id + 1,
-                ):
-                    if message.id <= last_id:
-                        continue
-
-                    if self.dry_run:
-                        processed += 1
-                        continue
-
-                    try:
-                        status, sent = await self._copy_message(message, destination_id)
-                    except Exception:
-                        self.log.exception(
-                            "History clone paused at source=%s message=%s; will resume from checkpoint",
-                            source_id, message.id,
-                        )
-                        paused = True
-                        break
-
-                    sent_id = None
-                    if sent is not None:
-                        sent_id = (
-                            sent[0].id if isinstance(sent, list) and sent
-                            else getattr(sent, "id", None)
-                        )
-                    self._record(
-                        source_id, message.id, destination_id, status,
-                        destination_message_id=sent_id,
-                    )
-                    last_id = message.id
-                    processed += 1
-                    self.log.info(
-                        "History item source=%s message=%s status=%s destination=%s",
-                        source_id, message.id, status, destination_id,
-                    )
-                    if self.max_delay > 0:
-                        await asyncio.sleep(random.uniform(self.min_delay, self.max_delay))
-
-                if paused:
-                    all_complete = False
-                    self.log.warning(
-                        "History clone paused source=%s processed_this_pass=%s checkpoint=%s",
-                        source_id, processed, self._last_id(source_id),
-                    )
-                elif self.dry_run:
-                    self.log.info(
-                        "History dry run complete source=%s messages_seen=%s; nothing was sent",
-                        source_id, processed,
-                    )
-                else:
-                    self.log.info(
-                        "History clone source snapshot complete source=%s processed=%s checkpoint=%s snapshot_max_id=%s",
-                        source_id, processed, self._last_id(source_id), snapshot_max_id,
-                    )
-            except FloodWaitError as exc:
+            if not await self._run_source_history(source_id, int(destination_raw)):
                 all_complete = False
-                wait_seconds = max(1, int(exc.seconds)) + 1
-                self.log.warning(
-                    "Telegram FloodWait while reading source=%s; waiting %s seconds",
-                    source_id, wait_seconds,
-                )
-                await asyncio.sleep(wait_seconds)
-            except Exception:
-                all_complete = False
-                self.log.exception(
-                    "History read failed source=%s; source will retry from checkpoint",
-                    source_id,
-                )
 
-        return all_complete
+        # A source without a route is not part of the ordered forwarding barrier;
+        # only mapped sources must complete before queued live delivery is released.
+        return all(
+            (self._source_state(source_id) or ("",))[0] == "COMPLETED"
+            for source_id in self.buffered_source_ids
+        )
 
     async def _drain_live_queue(self) -> bool:
         """Drain queued live messages in chronological order before live mode."""
