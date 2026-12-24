@@ -76,9 +76,16 @@ class HistoryClone:
         }
         # Dry runs must not hold up real-time forwarding.
         self.buffer_live = bool(self.buffered_source_ids) and not self.dry_run
+        # Each source is released independently after its own history and live
+        # queue are complete. Other sources may continue retrying meanwhile.
+        self.released_source_ids: set[int] = set()
 
     def should_buffer(self, source_id: int) -> bool:
-        return self.buffer_live and source_id in self.buffered_source_ids
+        return (
+            self.buffer_live
+            and source_id in self.buffered_source_ids
+            and source_id not in self.released_source_ids
+        )
 
     def enqueue_live_event(self, event) -> None:
         """Persist a live message ID; media is fetched later from its source."""
@@ -347,16 +354,16 @@ class HistoryClone:
             for source_id in self.buffered_source_ids
         )
 
-    async def _drain_live_queue(self) -> bool:
-        """Drain queued live messages in chronological order before live mode."""
+    async def _drain_live_queue(self, source_id: int) -> bool:
+        """Drain one source's live queue in message order before releasing it."""
         while True:
             row = self.db.execute(
                 """SELECT source_chat_id, source_message_id
                    FROM pending_live_messages
-                   WHERE status='pending'
-                   ORDER BY message_date ASC, source_chat_id ASC, source_message_id ASC
+                   WHERE status='pending' AND source_chat_id=?
+                   ORDER BY message_date ASC, source_message_id ASC
                    LIMIT 1"""
-            ).fetchone()
+            , (source_id,)).fetchone()
             if row is None:
                 # Allow already-dispatched Telegram update callbacks to persist
                 # their IDs before the final handoff to direct live forwarding.
@@ -367,7 +374,7 @@ class HistoryClone:
                        WHERE status='pending'
                        ORDER BY message_date ASC, source_chat_id ASC, source_message_id ASC
                        LIMIT 1"""
-                ).fetchone()
+                , (source_id,)).fetchone()
                 if row is None:
                     return True
 
@@ -430,25 +437,37 @@ class HistoryClone:
             return
 
         try:
-            while True:
-                complete = await self._run_history_pass()
-                if self.dry_run:
-                    self.buffer_live = False
-                    return
-                if not complete:
-                    await asyncio.sleep(10)
-                    continue
+            while self.released_source_ids != self.buffered_source_ids:
+                # Every source owns its own checkpoint and retry schedule. A
+                # transient GetHistory failure must not stop another source.
+                await self._run_history_pass()
 
-                if await self._drain_live_queue():
-                    # No await occurs between the empty-queue check and this state
-                    # change, so new events are either queued or handled live.
+                for source_id in sorted(self.buffered_source_ids - self.released_source_ids):
+                    state = self._source_state(source_id)
+                    if not state or state[0] != "COMPLETED":
+                        continue
+
+                    if await self._drain_live_queue(source_id):
+                        # No await occurs between the queue's final empty check
+                        # and this release, so new events are either persisted
+                        # in SQLite or forwarded directly, never lost in between.
+                        self.released_source_ids.add(source_id)
+                        self.log.info(
+                            "SOURCE_ORDERED_BACKFILL_COMPLETE source=%s; realtime forwarding released for this source",
+                            source_id,
+                        )
+
+                if self.released_source_ids == self.buffered_source_ids:
                     self.buffer_live = False
                     self.log.info(
-                        "ORDERED_BACKFILL_COMPLETE: history and queued live messages are drained; realtime forwarding released"
+                        "ORDERED_BACKFILL_COMPLETE: all source histories and per-source live queues are drained"
                     )
                     return
 
-                await asyncio.sleep(10)
+                # Short polling interval only checks due retry times; actual
+                # RPC retry cadence is controlled by persisted next_retry_at.
+                await asyncio.sleep(2)
         finally:
-            self.buffer_live = False
+            # Do not release unfinished sources on shutdown/error. A fresh
+            # process recreates the clone and resumes from SQLite checkpoints.
             self.db.close()
