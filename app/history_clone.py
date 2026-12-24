@@ -62,6 +62,16 @@ class HistoryClone:
                 updated_at TEXT NOT NULL
             )"""
         )
+        # COMPLETED describes the previous process's history snapshot, not a
+        # permanent terminal state. Re-scan from the durable checkpoint after
+        # restart so messages posted while the worker was offline are backfilled.
+        self.db.execute(
+            """UPDATE clone_source_state
+               SET status='RUNNING', retry_count=0, next_retry_at=0,
+                   last_error=NULL, updated_at=?
+               WHERE status='COMPLETED'""",
+            (datetime.now(timezone.utc).isoformat(),),
+        )
         self.db.commit()
 
         self.route_map = settings.FORWARD_ROUTE_MAP or {}
