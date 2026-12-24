@@ -430,12 +430,21 @@ class HistoryClone:
                     "LIVE_MESSAGE_DRAINED source_id=%s message_id=%s destination_id=%s status=%s",
                     source_id, message_id, destination_id, status,
                 )
-            except Exception:
-                # Keep the item pending and do not release live forwarding. A later
-                # retry first rechecks history, so it cannot overtake older items.
+            except Exception as exc:
+                # Keep the item pending and do not release this source. Retry
+                # through the same persisted per-source backoff state machine.
+                state = self._source_state(source_id)
+                retry_count = int(state[1]) + 1 if state else 1
+                wait_seconds = self._history_retry_delay(retry_count)
+                retry_at = datetime.now(timezone.utc).timestamp() + wait_seconds
+                self._set_source_state(
+                    source_id, "RETRYING", retry_count=retry_count,
+                    next_retry_at=retry_at,
+                    error=f"LiveQueue:{type(exc).__name__}: {str(exc)[:250]}",
+                )
                 self.log.exception(
-                    "Live queue paused source_id=%s message_id=%s; retrying without releasing live forwarding",
-                    source_id, message_id,
+                    "Live queue paused source_id=%s message_id=%s; retry_in=%.1fs; this source remains buffered",
+                    source_id, message_id, wait_seconds,
                 )
                 return False
 
