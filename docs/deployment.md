@@ -7,8 +7,8 @@ WF-03 (manual, master) -> test + build ARM64 -> GHCR prod-v<VERSION>-<sha>
   -> blue-release-requested -> platform-infra pins the digest -> reconcile-vps -> K3s
 ```
 
-platform-infra is the only thing that applies to the cluster. `infra/k3s` is the
-runtime contract it must carry; do not `kubectl apply` it from here.
+platform-infra owns the manifests (`apps/blue-xchange`) and is the only thing that
+applies to the cluster.
 
 ## Why Blue is different: the Telegram session
 
@@ -39,15 +39,20 @@ Then bump `VERSION` if needed and run **WF-03 Blue Production Deploy** on `maste
 
 ## One-time setup
 
-1. platform-infra: handle `blue-release-requested` and add the `blue-prod` app,
-   starting with `replicas: 0`.
-2. This repository: secret `PLATFORM_INFRA_TOKEN` (same token as TCE-dashboard).
-3. `GHCR_READ_TOKEN` in platform-infra must be able to read `blue-xchange/worker`.
+1. This repository: secret `PLATFORM_INFRA_TOKEN` (same token as TCE-dashboard).
+2. Merge the platform-infra onboarding PR. It creates the `blue-prod` namespace only.
+3. In platform-infra run `reconcile-vps` with `mode=apply`,
+   `target_app=blue-xchange`, `provision_credentials=true`.
+4. Run WF-03 here. The digest gets pinned but nothing is deployed yet.
+   `GHCR_READ_TOKEN` in platform-infra must be able to read `blue-xchange/worker`.
+5. In platform-infra add `- ../../apps/blue-xchange/overlays/prod` to
+   `environments/prod/kustomization.yaml`. This creates the volume and the
+   Deployment at 0 replicas.
 
 ## One-time cutover from Docker Compose
 
-Do this while the Deployment is still at `replicas: 0`. Commands run on the VPS in
-the directory that holds `.env` and `data/`.
+Do this after the setup above, while the Deployment is still at `replicas: 0`.
+Commands run on the VPS in the directory that holds `.env` and `data/`.
 
 1. Create the runtime Secret. Unlike Compose, `--from-env-file` keeps quotes, so
    remove any quotes around values in `.env` first.
@@ -106,7 +111,7 @@ the directory that holds `.env` and `data/`.
    kubectl -n blue-prod delete pod blue-data-loader
    ```
 
-5. Run WF-03 so a real digest is pinned, then set `replicas: 1` in platform-infra.
+5. Set `replicas: 1` in platform-infra (`apps/blue-xchange/overlays/prod/deployment.yaml`).
 6. Look for `SESSION_GUARD_OK` and `Telethon signed in as`:
 
    ```bash
