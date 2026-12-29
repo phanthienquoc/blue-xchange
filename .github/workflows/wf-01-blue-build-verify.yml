@@ -1,0 +1,33 @@
+name: WF-01 Blue Build Verify
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test + build image
+    # Same architecture as the production node.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test release helper
+        run: bash scripts/tests/ghcr-release-image.test.sh
+
+      - name: Build image
+        run: docker build --pull -t blue-worker:verify .
+
+      - name: Run tests inside the built image
+        run: |
+          docker run --rm --network none -v "$PWD/tests:/srv/tests:ro" \
+            blue-worker:verify python -m unittest discover -s tests

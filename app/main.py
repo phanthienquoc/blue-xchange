@@ -1,5 +1,8 @@
 import asyncio
+import os
+import signal
 from datetime import datetime
+from pathlib import Path
 from telethon import TelegramClient, events
 
 from app.config import load_settings
@@ -16,6 +19,24 @@ client = TelegramClient(settings.TG_SESSION, settings.TG_API_ID, settings.TG_API
 
 # Set during startup when ordered history backfill is enabled.
 history_clone = None
+
+# Created once Telegram is authorized; the Kubernetes readiness probe checks it.
+READY_FILE = Path(os.getenv("READY_FILE", "/tmp/blue-ready"))
+# Must stay below terminationGracePeriodSeconds / stop_grace_period (60s).
+SHUTDOWN_DRAIN_SECONDS = 45
+
+# Handler tasks that must finish before the process exits. Killing one between
+# the entry order and its stop-loss would leave an unprotected position.
+inflight: set[asyncio.Task] = set()
+shutting_down = False
+
+
+def track_inflight() -> None:
+    task = asyncio.current_task()
+    if task is not None and task not in inflight:
+        inflight.add(task)
+        task.add_done_callback(inflight.discard)
+
 
 binance = BinanceFutures(
     api_key=settings.BINANCE_API_KEY,
@@ -38,6 +59,7 @@ async def forward_all_messages(event):
     allowed_source_ids = set(settings.FORWARD_SOURCE_IDS or [])
     if not allowed_source_ids or event.chat_id not in allowed_source_ids:
         return
+    track_inflight()
 
     # During historical backfill, persist live message IDs and replay them only
     # after the older history has been copied. This prevents new posts overtaking
@@ -226,6 +248,10 @@ async def on_new_message(event):
     sig = parse_signal(text)
     if not sig:
         return
+    if shutting_down:
+        log.warning("TRADE_SKIPPED_SHUTTING_DOWN source_id=%s", event.chat_id)
+        return
+    track_inflight()
 
     # If it is a signal, always prepare info
     symbol = 'XAUUSDT'# map_symbol(sig.symbol)
@@ -321,9 +347,16 @@ async def run_telethon():
     # registered and must never forward a new message ahead of the backfill.
     if settings.ENABLE_HISTORY_CLONE:
         history_clone = HistoryClone(client, settings, log)
-    await client.start()
+    # Never fall back to client.start()'s interactive login: a container has no
+    # stdin, and a missing or revoked session needs an operator.
+    await client.connect()
+    if not await client.is_user_authorized():
+        raise RuntimeError(
+            "Telegram session is not authorized; see docs/deployment.md"
+        )
     me = await client.get_me()
     log.info(f"Telethon signed in as: {me.first_name} (@{me.username})")
+    READY_FILE.touch()
     if settings.ENABLE_HISTORY_CLONE:
         log.info("Starting ordered history backfill; live messages will be queued...")
         await history_clone.run()
@@ -339,10 +372,57 @@ async def run_bot():
     await bot_app.initialize()
     await bot_app.start()
     await bot_app.updater.start_polling()
-    await asyncio.Event().wait()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await bot_app.updater.stop()
+        await bot_app.stop()
+        await bot_app.shutdown()
+
+async def drain_inflight(timeout: float = SHUTDOWN_DRAIN_SECONDS):
+    """Let running copies and order placement finish before disconnecting."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while inflight:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            log.error("Shutdown drain timed out with %s handler(s) running", len(inflight))
+            return
+        await asyncio.wait(set(inflight), timeout=remaining)
+
+async def supervise(*coros):
+    """Run until SIGTERM/SIGINT or until any service ends, then stop cleanly.
+
+    A service ending on its own is a failure: exit non-zero so the container is
+    restarted instead of lingering with only half of the worker alive.
+    """
+    global shutting_down
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+
+    stop_task = asyncio.create_task(stop.wait())
+    services = [asyncio.create_task(coro) for coro in coros]
+    done, _ = await asyncio.wait([stop_task, *services], return_when=asyncio.FIRST_COMPLETED)
+
+    shutting_down = True
+    READY_FILE.unlink(missing_ok=True)
+    log.info("Shutting down; waiting for %s in-flight handler(s)", len(inflight))
+    await drain_inflight()
+    for task in (stop_task, *services):
+        task.cancel()
+    await asyncio.gather(stop_task, *services, return_exceptions=True)
+    # Flushes and closes the Telethon SQLite session.
+    await client.disconnect()
+
+    for task in services:
+        if task in done:
+            task.result()
+            raise RuntimeError("A worker service stopped unexpectedly")
 
 async def main():
     log.info("Starting Telethon + Telegram Bot...")
+    READY_FILE.unlink(missing_ok=True)
     
     # Verify Binance connection
     try:
@@ -355,7 +435,7 @@ async def main():
     except Exception as e:
         log.error(f"❌ Binance connection failed: {e}")
 
-    await asyncio.gather(run_telethon(), run_bot())
+    await supervise(run_telethon(), run_bot())
 
 if __name__ == "__main__":
     asyncio.run(main())
