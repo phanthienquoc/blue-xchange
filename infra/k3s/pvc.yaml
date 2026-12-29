@@ -1,0 +1,13 @@
+# Holds tg.session and history_clone.sqlite3. local-path deletes the data with
+# the claim: deleting this PVC or its namespace loses the Telegram login.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: blue-data
+  namespace: blue-prod
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi

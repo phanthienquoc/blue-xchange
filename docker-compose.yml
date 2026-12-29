@@ -3,6 +3,8 @@ services:
     build: .
     container_name: tg-signal-binance
     restart: unless-stopped
+    # Leave time to finish placing SL/TP and flush the Telegram session.
+    stop_grace_period: 60s
     env_file:
       - .env
     volumes:

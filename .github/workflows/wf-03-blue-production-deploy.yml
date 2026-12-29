@@ -1,0 +1,183 @@
+name: WF-03 Blue Production Deploy
+# Publishes one immutable ARM64 image and asks platform-infra to promote it.
+# Every release restarts the Telegram/trading worker, so it is never automatic.
+# Read docs/deployment.md before running this workflow.
+run-name: WF-03 Blue Production Deploy — ${{ github.ref_name }} — ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blue-production-release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/phanthienquoc/blue-xchange/worker
+
+jobs:
+  release:
+    name: Build, publish and request promotion
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Require master
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == "refs/heads/master" ]] || {
+            echo "::error::Production releases must run from master."
+            exit 1
+          }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve immutable release tag
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="$(cat VERSION)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::VERSION must be stable semver (x.y.z)."
+            exit 1
+          }
+          echo "tag=prod-v${VERSION}-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Require platform-infra support before publishing
+        env:
+          TOKEN: ${{ secrets.PLATFORM_INFRA_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$TOKEN" || { echo "::error::Missing repository secret: PLATFORM_INFRA_TOKEN"; exit 1; }
+          workflow="$(curl --fail-with-body -sS \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/phanthienquoc/platform-infra/contents/.github/workflows/gitops-image-promotion.yml)"
+          grep -Eq '^[[:space:]]+- blue-release-requested$' <<< "$workflow" || {
+            echo "::error::platform-infra does not handle blue-release-requested yet; nothing was published."
+            exit 1
+          }
+
+      - name: Build image (native ARM64)
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker build --pull -t "$IMAGE:$TAG" .
+          test "$(docker image inspect "$IMAGE:$TAG" --format '{{.Os}}/{{.Architecture}}')" = "linux/arm64"
+
+      - name: Run tests inside the release image
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          docker run --rm --network none -v "$PWD/tests:/srv/tests:ro" \
+            "$IMAGE:$TAG" python -m unittest discover -s tests
+
+      - name: Login to GHCR
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx for registry inspection
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Publish the tested image, or reuse an existing release tag
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          state="$(bash scripts/ghcr-release-image.sh state "$IMAGE:$TAG")"
+          if [[ "$state" == "absent" ]]; then
+            docker push "$IMAGE:$TAG"
+          else
+            echo "Release tag already exists; reusing the published image."
+          fi
+
+      - name: Verify registry digest and ARM64 platform
+        id: image
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          digest="$(bash scripts/ghcr-release-image.sh digest "$IMAGE:$TAG")"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Request platform-infra promotion
+        id: dispatch
+        env:
+          TOKEN: ${{ secrets.PLATFORM_INFRA_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          payload="$(jq -cn \
+            --arg release "$TAG" \
+            --arg worker_digest "$DIGEST" \
+            --arg source_run_id "$GITHUB_RUN_ID" \
+            --arg source_run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg source_event "$GITHUB_EVENT_NAME" \
+            --arg source_head_sha "$GITHUB_SHA" \
+            '{event_type: "blue-release-requested", client_payload: {
+              app: "blue-xchange",
+              release: $release,
+              worker_digest: $worker_digest,
+              source_run_id: $source_run_id,
+              source_run_attempt: $source_run_attempt,
+              source_workflow_path: ".github/workflows/wf-03-blue-production-deploy.yml",
+              source_event: $source_event,
+              source_head_sha: $source_head_sha}}')"
+          echo "dispatched_at=$(date -u +%s)" >> "$GITHUB_OUTPUT"
+          curl --fail-with-body -sS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/phanthienquoc/platform-infra/dispatches \
+            -d "$payload"
+
+      - name: Verify platform-infra scheduled the promotion
+        env:
+          TOKEN: ${{ secrets.PLATFORM_INFRA_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          DISPATCHED_AT: ${{ steps.dispatch.outputs.dispatched_at }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 12); do
+            runs="$(curl --fail-with-body -sS \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/phanthienquoc/platform-infra/actions/runs?event=repository_dispatch&per_page=20")"
+            url="$(jq -r --argjson cutoff "$DISPATCHED_AT" --arg title "GitOps Image Promotion — blue-xchange / $TAG" '
+              [.workflow_runs[]
+               | select((.created_at | fromdateiso8601) >= ($cutoff - 5) and .display_title == $title)
+               | .html_url] | first // empty' <<< "$runs")"
+            if [[ -n "$url" ]]; then
+              echo "Promotion scheduled: $url"
+              exit 0
+            fi
+            echo "Promotion not visible yet (attempt $attempt/12)."
+            sleep 5
+          done
+          echo "::error::platform-infra did not schedule the promotion within 60 seconds."
+          exit 1
+
+      - name: Write release summary
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          {
+            echo "### Blue release requested"
+            echo "- Tag: \`$TAG\`"
+            echo "- Image: \`$IMAGE@$DIGEST\`"
+            echo "- Rollout and health are verified by platform-infra, not by this run."
+          } >> "$GITHUB_STEP_SUMMARY"
