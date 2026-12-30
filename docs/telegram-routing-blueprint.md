@@ -11,6 +11,8 @@ Telethon copies incoming messages from explicitly allowlisted source chats into 
 - Never put secrets in source control. Configure environment variables in the deployment secret store or .env.
 
 ## 3. Configuration
+These can be set in the database instead of the environment; see [configuration.md](configuration.md).
+
 - FORWARD_SOURCE_IDS: allowed source chat/channel IDs (JSON list or comma-separated); required for forwarding. Current source channels: Hội Quán Đốc Tờ Hoè (`-1001404005753`) and TheBlueForexBoss (`-1001685845137`). DoctorHoe and XAU Trading Signal are destinations in the explicit map below, not sources.
 - DoctorHoe (`@mrqdoctorlearning`, `-1006039624931`)
 - XAU Trading Signal (`@mrQTradingHub`, `-1006047570088`). Both values are supplied in Telegram's channel ID format; verify against Telethon's `event.chat_id` in the running account before production enablement.

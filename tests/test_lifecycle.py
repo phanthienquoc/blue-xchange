@@ -124,6 +124,28 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
             await worker.on_signal_post(self.post())
         self.client.send_message.assert_awaited_once()
 
+    async def test_config_changes_apply_live_and_bad_ones_are_ignored(self):
+        answers = [{"SIGNAL_SOURCE_IDS": [-7]}, OSError("down"), {"SIGNAL_SOURCE_IDS": "bad"}, {}]
+        seen = []
+
+        async def fetch(_url):
+            seen.append(worker.settings.SIGNAL_SOURCE_IDS)
+            if not answers:
+                raise asyncio.CancelledError
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with (
+            patch.object(worker, "settings", worker.env_settings),
+            patch.object(worker, "fetch_config", fetch),
+            patch.object(worker, "CONFIG_REFRESH_SECONDS", 0),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await worker.watch_db_config()
+        self.assertEqual(seen, [[-1001], [-7], [-7], [-7], [-1001]])
+
 
 if __name__ == "__main__":
     unittest.main()

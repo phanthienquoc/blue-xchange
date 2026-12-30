@@ -8,18 +8,23 @@ from telethon import TelegramClient, events
 from telethon.tl.types import MessageMediaWebPage
 
 from app.config import load_settings
+from app.db_config import CONFIG_KEYS, fetch_config, merge
 from app.logger import setup_logger
 from app.parser import parse_signal
 from app.history_clone import HistoryClone
 from app.signal_relay import NotASignal, to_tce_signal
 
-settings = load_settings()
+env_settings = load_settings()
+# Replaced as a whole when blue.config changes.
+settings = env_settings
 log = setup_logger(settings.LOG_LEVEL)
 
 client = TelegramClient(settings.TG_SESSION, settings.TG_API_ID, settings.TG_API_HASH)
 
 # Set during startup when ordered history backfill is enabled.
 history_clone = None
+
+CONFIG_REFRESH_SECONDS = 30
 
 # Created once Telegram is authorized; the Kubernetes readiness probe checks it.
 READY_FILE = Path(os.getenv("READY_FILE", "/tmp/blue-ready"))
@@ -314,10 +319,37 @@ async def supervise(*coros):
             task.result()
             raise RuntimeError("A worker service stopped unexpectedly")
 
+async def load_db_config():
+    global settings
+    latest = merge(env_settings, await fetch_config(env_settings.CONFIG_DATABASE_URL))
+    changed = sorted(key for key in CONFIG_KEYS if getattr(latest, key) != getattr(settings, key))
+    if changed:
+        settings = latest
+        log.info("CONFIG_LOADED %s", {key: getattr(latest, key) for key in changed})
+
+async def watch_db_config():
+    """Follow blue.config. The last good settings stay in use while it is unreachable or invalid."""
+    last_problem = None
+    while True:
+        await asyncio.sleep(CONFIG_REFRESH_SECONDS)
+        try:
+            await load_db_config()
+            last_problem = None
+        except Exception as exc:
+            problem = f"{type(exc).__name__}: {exc}"
+            if problem != last_problem:
+                log.error("CONFIG_REFRESH_FAILED keeping the current settings: %s", problem)
+            last_problem = problem
+
 async def main():
     log.info("Starting Telethon...")
     READY_FILE.unlink(missing_ok=True)
-    await supervise(run_telethon())
+    services = [run_telethon()]
+    if env_settings.CONFIG_DATABASE_URL:
+        # At start there are no good settings to fall back on, so a failure stops the worker.
+        await load_db_config()
+        services.append(watch_db_config())
+    await supervise(*services)
 
 if __name__ == "__main__":
     asyncio.run(main())

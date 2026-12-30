@@ -8,6 +8,7 @@ class Settings(BaseModel):
     TG_API_HASH: str
     TG_SESSION: str
     TG_LISTEN_CHAT_ID: str
+    CONFIG_DATABASE_URL: Optional[str] = None
     TRADING_SOURCE_ID: Optional[str] = None
     TG_FORWARD_CHAT_ID: Optional[str] = None
     KNOWLEDGE_TARGET_ID: Optional[str] = None
@@ -82,6 +83,7 @@ def load_settings() -> Settings:
         TG_API_ID=int(os.getenv("TG_API_ID", "0")),
         TG_API_HASH=os.getenv("TG_API_HASH", ""),
         TG_SESSION=os.getenv("TG_SESSION", "/data/tg.session"),
+        CONFIG_DATABASE_URL=os.getenv("CONFIG_DATABASE_URL", "").strip() or None,
         TG_LISTEN_CHAT_ID=os.getenv("TG_LISTEN_CHAT_ID", ""),
         TRADING_SOURCE_ID=os.getenv("TRADING_SOURCE_ID") or None,
         TG_FORWARD_CHAT_ID=os.getenv("TG_FORWARD_CHAT_ID") or None,
