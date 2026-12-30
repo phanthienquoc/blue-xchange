@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -31,6 +32,7 @@ def main() -> int:
     search.add_argument("question")
     ask = commands.add_parser("ask", help="answer with sources; without a question, ask repeatedly")
     ask.add_argument("question", nargs="?")
+    ask.add_argument("--json", action="store_true", help="print the answer as JSON")
     ask.add_argument("--model", default=DEFAULT_MODEL)
     commands.add_parser("eval", help="measure search on rag/eval/retrieval.jsonl")
     args = parser.parse_args()
@@ -62,7 +64,14 @@ def main() -> int:
         pipeline = rag_pipeline(store, embedder, ChatGenerator(client, args.model))
         try:
             if args.question:
-                show(pipeline.ask(args.question))
+                answer = pipeline.ask(args.question)
+                if args.json:
+                    print(json.dumps({
+                        "text": answer.text,
+                        "sources": [{"id": source.id, "link": source.link} for source in answer.sources],
+                    }, ensure_ascii=False))
+                else:
+                    show(answer)
             else:
                 while question := input("\nHỏi (Enter để thoát): ").strip():
                     show(pipeline.ask(question))

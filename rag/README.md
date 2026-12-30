@@ -1,10 +1,25 @@
 # RAG over an exported channel
 
 Ask questions about a channel's posts and get an answer with a link to each post it used. The input is
-the JSON file from [`/export`](../docs/history-export.md). It is separate from the Blue worker: its
-packages are not in the worker image and it never touches the Telegram session.
+the JSON file from [`/export`](../docs/history-export.md).
 
-## Run
+## Ask in Telegram
+
+In **Saved Messages** of the account Blue is signed in with:
+
+```text
+/index @channel_name
+/ask Lạm phát tăng thì vàng có tăng không?
+```
+
+`/index` reads the channel and makes it searchable. Send it once, and again to pick up new posts. There
+is one index: another channel replaces it. Blue needs `GEMINI_API_KEY` in its environment and
+about 700 MB of free memory while a command runs.
+
+The RAG runs as a separate low-priority process with its own packages (`/opt/rag` in the image), so it
+cannot slow down or crash the copying of signals. It does not get the Telegram credentials.
+
+## Run on the command line
 
 ```bash
 python -m venv .venv-rag && .venv-rag/bin/pip install -r rag/requirements.txt
@@ -18,7 +33,7 @@ python -m venv .venv-rag && .venv-rag/bin/pip install -r rag/requirements.txt
 .venv-rag/bin/python -m rag ask "Lạm phát tăng thì vàng có tăng không?"
 ```
 
-The first run downloads the embedding model (about 500 MB). `ask` needs `GEMINI_API_KEY` in the
+The first run downloads the embedding model (about 130 MB). `ask` needs `GEMINI_API_KEY` in the
 environment; `index`, `search` and `eval` need no key.
 On the free tier the default model answers 500 questions a day, 15 a minute. `--model gemini-helium` is
 stronger but allows 20 a day. Indexing 7,505 posts takes about a minute on
@@ -39,7 +54,7 @@ Each one has an interface in `types.py` and is chosen in `pipeline.py`, so it ca
 | --- | --- | --- |
 | Loader | `TelegramExportLoader` | |
 | Chunker | `PostChunker` | A post is one thought (median 162 characters). Very short ones join the post before. |
-| Embedder | `FastEmbedder` (`multilingual-e5-small`) | Runs locally; best in the comparison below. |
+| Embedder | `FastEmbedder` (`multilingual-e5-small`, 8-bit) | Runs locally; best in the comparison below. |
 | Store | `SqliteStore` | One file. At this size a full vector scan takes milliseconds, so no vector database. |
 | Retriever | `HybridRetriever` | Keywords find names and numbers, vectors find other wording. Merged by rank. |
 | ContextBuilder | `NeighbourContext` | Adds 1 post before and 2 after, since thoughts continue across posts. |
@@ -55,10 +70,12 @@ Share of questions whose expected post is in the first 1, 5 or 12 results:
 | Keyword only | 0.37 | 0.70 | 0.83 |
 | Vector only, MiniLM | 0.37 | 0.53 | 0.53 |
 | Vector only, e5-small | 0.50 | 0.80 | 0.83 |
+| Vector only, e5-small 8-bit | 0.57 | 0.83 | 0.87 |
 | Hybrid, MiniLM | 0.50 | 0.77 | 0.80 |
-| **Hybrid, e5-small** | **0.50** | **0.83** | **0.87** |
+| Hybrid, e5-small | 0.50 | 0.83 | 0.87 |
+| **Hybrid, e5-small 8-bit** | **0.50** | **0.83** | **0.90** |
 
-`ask` uses the first 20 results; with their neighbours, the expected post is in the context for 93% of
+`ask` uses the first 20 results; with their neighbours, the expected post is in the context for about 93% of
 the questions. The real figure is higher, because the author repeats ideas and other posts that also
 answer a question do not count. With 30 questions, one question is 3 points: do not read small
 differences as real.

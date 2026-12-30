@@ -109,7 +109,9 @@ Commands run on the VPS in the directory that holds `.env` and `data/`.
    kubectl -n blue-prod delete pod blue-data-loader
    ```
 
-5. Set `replicas: 1` in platform-infra (`apps/blue-xchange/overlays/prod/deployment.yaml`).
+5. For `/ask`, raise the worker's memory limit there from 512Mi to 1536Mi: a RAG run needs about
+   700 MB, and hitting the limit can restart the worker. `GEMINI_API_KEY` must be in the Secret.
+   Then set `replicas: 1` in platform-infra (`apps/blue-xchange/overlays/prod/deployment.yaml`).
 6. Look for `SESSION_GUARD_OK` and `Telethon signed in as`:
 
    ```bash

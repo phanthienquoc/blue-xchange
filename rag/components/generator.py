@@ -72,6 +72,9 @@ class ChatGenerator:
             raise GenerationError(f"The request limit of {self.model} is used up. Try again in a minute, or tomorrow.") from exc
         except openai.InternalServerError as exc:
             raise GenerationError(f"{self.model} is overloaded. Try again in a moment.") from exc
+        except openai.APIStatusError as exc:
+            reason = " ".join(exc.response.text.split())[:300]
+            raise GenerationError(f"{self.model} refused the request ({exc.status_code}): {reason}") from exc
         except (openai.OpenAIError, ValidationError) as exc:
             raise GenerationError(f"The model request failed: {exc}") from exc
         choice = response.choices[0]

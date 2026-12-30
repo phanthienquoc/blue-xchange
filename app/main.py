@@ -6,6 +6,7 @@ from datetime import datetime
 from pathlib import Path
 from telethon import TelegramClient, events
 
+from app.assistant import AssistantError, ask, build_index
 from app.config import load_settings
 from app.db_config import CONFIG_KEYS, fetch_config, merge
 from app.logger import setup_logger
@@ -33,8 +34,9 @@ SHUTDOWN_DRAIN_SECONDS = 45
 # Copies that must finish before the process exits, so a deploy drops none.
 inflight: set[asyncio.Task] = set()
 
-# One export at a time: they share the Telegram request limit with the copies.
-export_lock = asyncio.Lock()
+# One command at a time: they share the Telegram request limit and the server with the copies.
+command_lock = asyncio.Lock()
+BUSY = "Đang làm việc khác. Đợi xong rồi gửi lại nhé."
 
 
 def track_inflight() -> None:
@@ -184,10 +186,10 @@ async def export_history(event):
     if not name:
         await event.reply("Cách dùng: /export @tên_channel, hoặc link t.me, hoặc ID")
         return
-    if export_lock.locked():
-        await event.reply("Đang xuất một channel khác. Đợi xong rồi gửi lại nhé.")
+    if command_lock.locked():
+        await event.reply(BUSY)
         return
-    async with export_lock:
+    async with command_lock:
         status = await event.reply("Đang đọc lịch sử…")
         try:
             chat = await find_chat(client, name)
@@ -209,6 +211,58 @@ async def export_history(event):
         except Exception:
             log.exception("HISTORY_EXPORT_FAILED chat=%s", name)
             await status.edit("Xuất bị lỗi. Xem log HISTORY_EXPORT_FAILED.")
+
+@client.on(events.NewMessage(outgoing=True, chats="me", pattern=r"^/index(?:\s+(\S+))?\s*$"))
+async def index_history(event):
+    """Makes one channel searchable for /ask. Another channel replaces it."""
+    name = event.pattern_match.group(1)
+    if not name:
+        await event.reply("Cách dùng: /index @tên_channel, hoặc link t.me, hoặc ID")
+        return
+    if command_lock.locked():
+        await event.reply(BUSY)
+        return
+    async with command_lock:
+        status = await event.reply("Đang đọc lịch sử…")
+        try:
+            chat = await find_chat(client, name)
+            rows = await read_history(
+                client, chat, lambda count: status.edit(f"Đang đọc lịch sử… {count} tin")
+            )
+            title = getattr(chat, "title", None) or name
+            await status.edit(f"Đang lập chỉ mục {len(rows)} tin. Lần đầu có thể mất vài phút…")
+            with tempfile.TemporaryDirectory() as directory:
+                _, data = write_files(Path(directory), str(chat.id), title, rows)
+                result = await build_index(data)
+            await status.edit(f"Xong. Giờ bạn hỏi được về {title}: /ask câu hỏi")
+            log.info("RAG_INDEXED chat_id=%s %s", chat.id, result)
+        except (ExportError, AssistantError) as exc:
+            log.warning("RAG_INDEX_FAILED chat=%s: %s", name, exc)
+            await status.edit(f"Chưa lập được chỉ mục: {exc}"[:1000])
+        except Exception:
+            log.exception("RAG_INDEX_FAILED chat=%s", name)
+            await status.edit("Lập chỉ mục bị lỗi. Xem log RAG_INDEX_FAILED.")
+
+@client.on(events.NewMessage(outgoing=True, chats="me", pattern=r"^/ask(?:\s+([\s\S]+))?$"))
+async def answer_question(event):
+    question = (event.pattern_match.group(1) or "").strip()
+    if not question:
+        await event.reply("Cách dùng: /ask câu hỏi")
+        return
+    if command_lock.locked():
+        await event.reply(BUSY)
+        return
+    async with command_lock:
+        status = await event.reply("Đang tìm…")
+        try:
+            # Plain text: the answer must not be read as Markdown.
+            await status.edit(await ask(question), parse_mode=None, link_preview=False)
+        except AssistantError as exc:
+            log.warning("RAG_ASK_FAILED: %s", exc)
+            await status.edit(f"Chưa trả lời được: {exc}"[:1000], parse_mode=None)
+        except Exception:
+            log.exception("RAG_ASK_FAILED")
+            await status.edit("Bị lỗi. Xem log RAG_ASK_FAILED.")
 
 async def notify_startup_targets():
     """Notify all routing target chats that the app has started."""
