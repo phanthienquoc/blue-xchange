@@ -1,9 +1,11 @@
 import asyncio
 import os
+import re
 import signal
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 _tmp = tempfile.TemporaryDirectory()
@@ -12,37 +14,40 @@ os.environ.update(
     TG_API_ID="1",
     TG_API_HASH="test",
     READY_FILE=f"{_tmp.name}/ready",
+    FORWARD_SOURCE_IDS="-1001",
 )
 
 from app import main as worker  # noqa: E402
 
+worker_client = worker.client
+
+
 
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        worker.shutting_down = False
         worker.inflight.clear()
         self.client = AsyncMock()
         patcher = patch.object(worker, "client", self.client)
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    async def test_sigterm_waits_for_inflight_order_before_disconnect(self):
+    async def test_sigterm_waits_for_running_copy_before_disconnect(self):
         events = []
         self.client.disconnect.side_effect = lambda: events.append("disconnect")
 
-        async def place_order():
+        async def copy_message():
             worker.track_inflight()
-            events.append("entry")
+            events.append("start")
             os.kill(os.getpid(), signal.SIGTERM)
             await asyncio.sleep(0.1)
-            events.append("stop-loss")
+            events.append("copied")
 
         async def service():
-            asyncio.create_task(place_order())
+            asyncio.create_task(copy_message())
             await asyncio.Event().wait()
 
         await worker.supervise(service())
-        self.assertEqual(events, ["entry", "stop-loss", "disconnect"])
+        self.assertEqual(events, ["start", "copied", "disconnect"])
 
     async def test_drain_is_bounded(self):
         async def stuck():
@@ -66,6 +71,54 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.client.start.assert_not_called()
         self.assertFalse(Path(os.environ["READY_FILE"]).exists())
 
+    async def test_config_changes_apply_live_and_bad_ones_are_ignored(self):
+        answers = [{"FORWARD_SOURCE_IDS": [-7]}, OSError("down"), {"FORWARD_SOURCE_IDS": "bad"}, {}]
+        seen = []
+
+        async def fetch(_url):
+            seen.append(worker.settings.FORWARD_SOURCE_IDS)
+            if not answers:
+                raise asyncio.CancelledError
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        with (
+            patch.object(worker, "settings", worker.env_settings),
+            patch.object(worker, "fetch_config", fetch),
+            patch.object(worker, "CONFIG_REFRESH_SECONDS", 0),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await worker.watch_db_config()
+        self.assertEqual(seen, [[-1001], [-7], [-7], [-7], [-1001]])
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExportCommandTest(unittest.IsolatedAsyncioTestCase):
+    async def test_export_sends_both_files_to_saved_messages(self):
+        event = AsyncMock()
+        event.pattern_match = re.match(r"^/export(?:\s+(\S+))?", "/export @x")
+        chat = SimpleNamespace(id=5, title="T", username="x")
+        rows = [{"id": 1, "date": "2026-12-23T00:00:00+00:00", "text": "a", "html": "a",
+                 "media": None, "reply_to": None, "link": None}]
+        sent = []
+
+        async def send_file(target, files, caption):
+            sent.append((target, [file.name for file in files], all(file.exists() for file in files)))
+
+        with patch.object(worker, "client", AsyncMock(send_file=send_file)), \
+                patch.object(worker, "find_chat", AsyncMock(return_value=chat)), \
+                patch.object(worker, "read_history", AsyncMock(return_value=rows)):
+            await worker.export_history(event)
+        self.assertEqual(sent, [("me", ["x.html", "x.json"], True)])
+
+    def test_export_listens_only_to_own_saved_messages(self):
+        builders = [event for callback, event in worker_client.list_event_handlers()
+                    if callback is worker.export_history]
+        self.assertEqual(len(builders), 1)
+        self.assertTrue(builders[0].outgoing)
+        self.assertEqual(builders[0].chats, "me")

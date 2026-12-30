@@ -1,18 +1,21 @@
 import asyncio
 import os
 import signal
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from telethon import TelegramClient, events
 
 from app.config import load_settings
+from app.db_config import CONFIG_KEYS, fetch_config, merge
 from app.logger import setup_logger
+from app.history_export import ExportError, find_chat, read_history, write_files
 from app.parser import parse_signal
-from app.binance_client import BinanceFutures
-from app.bot_server import build_bot_app
 from app.history_clone import HistoryClone
 
-settings = load_settings()
+env_settings = load_settings()
+# Replaced as a whole when blue.config changes.
+settings = env_settings
 log = setup_logger(settings.LOG_LEVEL)
 
 client = TelegramClient(settings.TG_SESSION, settings.TG_API_ID, settings.TG_API_HASH)
@@ -20,15 +23,18 @@ client = TelegramClient(settings.TG_SESSION, settings.TG_API_ID, settings.TG_API
 # Set during startup when ordered history backfill is enabled.
 history_clone = None
 
+CONFIG_REFRESH_SECONDS = 30
+
 # Created once Telegram is authorized; the Kubernetes readiness probe checks it.
 READY_FILE = Path(os.getenv("READY_FILE", "/tmp/blue-ready"))
 # Must stay below terminationGracePeriodSeconds / stop_grace_period (60s).
 SHUTDOWN_DRAIN_SECONDS = 45
 
-# Handler tasks that must finish before the process exits. Killing one between
-# the entry order and its stop-loss would leave an unprotected position.
+# Copies that must finish before the process exits, so a deploy drops none.
 inflight: set[asyncio.Task] = set()
-shutting_down = False
+
+# One export at a time: they share the Telegram request limit with the copies.
+export_lock = asyncio.Lock()
 
 
 def track_inflight() -> None:
@@ -37,21 +43,6 @@ def track_inflight() -> None:
         inflight.add(task)
         task.add_done_callback(inflight.discard)
 
-
-binance = BinanceFutures(
-    api_key=settings.BINANCE_API_KEY,
-    api_secret=settings.BINANCE_API_SECRET,
-    base_url=settings.BINANCE_BASE_URL,
-)
-
-
-def map_symbol(tg_symbol: str) -> str:
-    return settings.SYMBOL_MAP.get(tg_symbol, tg_symbol)
-
-
-def calc_qty(usdt: float, leverage: int, entry_price: float) -> float:
-    notional = usdt * leverage
-    return notional / entry_price
 
 @client.on(events.NewMessage(incoming=True))
 async def forward_all_messages(event):
@@ -123,7 +114,7 @@ async def forward_all_messages(event):
         to_id = int(str(target_id).strip())
         entities = event.message.entities or None
 
-        # Copy the original text/media as a new message. This path never calls Binance.
+        # Copy the original text/media as a new message.
         if event.message.photo or event.message.document:
             try:
                 await client.send_file(
@@ -185,22 +176,39 @@ async def forward_all_messages(event):
             getattr(event.message, "id", None),
         )
 
-async def notify_chats(message: str):
-    """Send message to TG_ADMIN_CHAT_ID and TG_ORDER_CHAT_ID"""
-    chats_to_notify = []
-    if settings.TG_ADMIN_CHAT_ID:
-        chats_to_notify.append(settings.TG_ADMIN_CHAT_ID)
-    if settings.TG_ORDER_CHAT_ID:
-        chats_to_notify.append(settings.TG_ORDER_CHAT_ID)
-
-    for chat_id in chats_to_notify:
+# Only the account owner can write in Saved Messages. Doing the export here, and not in a second
+# process, keeps the session in one place.
+@client.on(events.NewMessage(outgoing=True, chats="me", pattern=r"^/export(?:\s+(\S+))?\s*$"))
+async def export_history(event):
+    name = event.pattern_match.group(1)
+    if not name:
+        await event.reply("Cách dùng: /export @tên_channel, hoặc link t.me, hoặc ID")
+        return
+    if export_lock.locked():
+        await event.reply("Đang xuất một channel khác. Đợi xong rồi gửi lại nhé.")
+        return
+    async with export_lock:
+        status = await event.reply("Đang đọc lịch sử…")
         try:
-            target_id = chat_id
-            if str(target_id).replace('-', '').isdigit():
-                target_id = int(target_id)
-            await client.send_message(target_id, message)
-        except Exception as e:
-            log.error(f"Failed to send notification to {chat_id}: {e}")
+            chat = await find_chat(client, name)
+            rows = await read_history(
+                client, chat, lambda count: status.edit(f"Đang đọc lịch sử… {count} tin")
+            )
+            if not rows:
+                raise ExportError("Channel này chưa có tin nào.")
+            title = getattr(chat, "title", None) or name
+            with tempfile.TemporaryDirectory() as directory:
+                files = write_files(
+                    Path(directory), getattr(chat, "username", None) or str(chat.id), title, rows
+                )
+                await client.send_file("me", files, caption=f"{title}: {len(rows)} tin")
+            await status.edit("Xuất xong.")
+            log.info("HISTORY_EXPORTED chat_id=%s messages=%s", chat.id, len(rows))
+        except ExportError as exc:
+            await status.edit(str(exc))
+        except Exception:
+            log.exception("HISTORY_EXPORT_FAILED chat=%s", name)
+            await status.edit("Xuất bị lỗi. Xem log HISTORY_EXPORT_FAILED.")
 
 async def notify_startup_targets():
     """Notify all routing target chats that the app has started."""
@@ -229,118 +237,6 @@ async def notify_startup_targets():
         except Exception as e:
             log.error(f"Failed to send startup notification to {target_str}: {e}")
 
-@client.on(events.NewMessage(incoming=True))
-async def on_new_message(event):
-    """Execute trading signals only when explicitly enabled and source-allowlisted."""
-    if not settings.ENABLE_TRADE_EXECUTION:
-        return
-
-    allowed_trade_source_ids = set(settings.TRADE_EXECUTION_SOURCE_IDS or [])
-    if not allowed_trade_source_ids or event.chat_id not in allowed_trade_source_ids:
-        return
-
-
-    text = event.raw_text.strip()
-    if not text:
-        return
-
-    # Try to parse as signal first
-    sig = parse_signal(text)
-    if not sig:
-        return
-    if shutting_down:
-        log.warning("TRADE_SKIPPED_SHUTTING_DOWN source_id=%s", event.chat_id)
-        return
-    track_inflight()
-
-    # If it is a signal, always prepare info
-    symbol = 'XAUUSDT'# map_symbol(sig.symbol)
-    side = sig.side.upper()
-    close_side = "BUY" if side == "SELL" else "SELL"
-    
-    qty = calc_qty(settings.DEFAULT_USDT_PER_TRADE, settings.DEFAULT_LEVERAGE, sig.entry)
-    qty = await binance.round_quantity(symbol, qty)
-    qty = float(f"{qty:.3f}")
-
-    # Determine SL price
-    sl_price = sig.sl
-    if sl_price is None and settings.PLACE_SL_ORDER:
-        if side == "BUY":
-            sl_price = sig.entry - 10
-        else:
-            sl_price = sig.entry + 10
-
-    # Determine TP price
-    tp_price = None
-    if settings.PLACE_TP_ORDERS and sig.tps:
-        idx = settings.TP_INDEX - 1
-        if 0 <= idx < len(sig.tps):
-            tp_price = sig.tps[idx]
-
-    chat = await event.get_chat()
-    chat_info = f"{chat.title if hasattr(chat, 'title') else chat.first_name} (ID: {event.chat_id})"
-    
-    order_info = (
-        f"🌟 *Signal Detected*\n"
-        f"• From: `{chat_info}`\n"
-        f"• Symbol: `{symbol}` ({sig.symbol})\n"
-        f"• Side: `{side}`\n"
-        f"• Entry: `{sig.entry}`\n"
-        f"• SL: `{sl_price if sl_price else 'N/A'}`\n"
-        f"• TP: `{tp_price if tp_price else 'N/A'}`"
-    )
-    
-    # Always notify TG_ORDER_CHAT_ID if it's a signal
-    # if settings.TG_ORDER_CHAT_ID:
-    #     try:
-    #         target_id = settings.TG_ORDER_CHAT_ID
-    #         if str(target_id).replace('-', '').isdigit():
-    #             target_id = int(target_id)
-    #         await client.send_message(target_id, order_info)
-    #         log.info(f"📢 Signal info sent to {settings.TG_ORDER_CHAT_ID}")
-    #     except Exception as e:
-    #         log.error(f"Failed to send order info to order chat: {e}")
-
-    log.info(f"🚀 Executing trade for signal from {chat_info}...")
-    
-    # Notify Admin that execution is starting
-    notify_msg = f"⚡ *Executing Trade*\n" + order_info
-    await notify_chats(notify_msg)
-
-    if qty <= 0:
-        log.error("Invalid qty")
-        return
-
-    # entry order
-    try:
-        r_entry = await binance.market_order(symbol, side, qty)
-        await notify_chats(f"✅ *ENTRY OK*\n`{symbol}` {side} qty `{qty}` price `{r_entry.get('avgPrice', sig.entry)}`")
-    except Exception as e:
-        err_msg = f"❌ *ENTRY FAILED*\n`{symbol}` {side} qty `{qty}` price `\nError: `{e}`"
-        log.error(f"Entry order failed: {e}")
-        await notify_chats(err_msg)
-        return
-
-    # TP
-    if tp_price:
-        try:
-            r_tp = await binance.limit_reduce_only(symbol, close_side, qty, tp_price)
-            log.info(f"TP{settings.TP_INDEX} placed @ {tp_price}: {r_tp}")
-            await notify_chats(f"🎯 *TP{settings.TP_INDEX} Placed*\nPrice: `{tp_price}`")
-        except Exception as e:
-            log.error(f"TP{settings.TP_INDEX} failed @ {tp_price}: {e}")
-            await notify_chats(f"⚠️ *TP{settings.TP_INDEX} Failed*\nError: `{e}`")
-
-    # SL
-    if settings.PLACE_SL_ORDER and sl_price:
-        try:
-            r_sl = await binance.stop_market_reduce_only(symbol, close_side, qty, sl_price)
-            log.info(f"SL placed @ {sl_price}: {r_sl}")
-            await notify_chats(f"🛑 *SL Placed*\nPrice: `{sl_price}`")
-        except Exception as e:
-            log.error(f"SL failed: {e}")
-            await notify_chats(f"⚠️ *SL Failed*\nError: `{e}`")
-
 async def run_telethon():
     global history_clone
     # Open the durable queue before connecting: event handlers are already
@@ -367,20 +263,8 @@ async def run_telethon():
         
     await client.run_until_disconnected()
 
-async def run_bot():
-    bot_app = build_bot_app()
-    await bot_app.initialize()
-    await bot_app.start()
-    await bot_app.updater.start_polling()
-    try:
-        await asyncio.Event().wait()
-    finally:
-        await bot_app.updater.stop()
-        await bot_app.stop()
-        await bot_app.shutdown()
-
 async def drain_inflight(timeout: float = SHUTDOWN_DRAIN_SECONDS):
-    """Let running copies and order placement finish before disconnecting."""
+    """Let running copies finish before disconnecting."""
     deadline = asyncio.get_running_loop().time() + timeout
     while inflight:
         remaining = deadline - asyncio.get_running_loop().time()
@@ -393,9 +277,8 @@ async def supervise(*coros):
     """Run until SIGTERM/SIGINT or until any service ends, then stop cleanly.
 
     A service ending on its own is a failure: exit non-zero so the container is
-    restarted instead of lingering with only half of the worker alive.
+    restarted instead of lingering without a Telegram connection.
     """
-    global shutting_down
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -405,7 +288,6 @@ async def supervise(*coros):
     services = [asyncio.create_task(coro) for coro in coros]
     done, _ = await asyncio.wait([stop_task, *services], return_when=asyncio.FIRST_COMPLETED)
 
-    shutting_down = True
     READY_FILE.unlink(missing_ok=True)
     log.info("Shutting down; waiting for %s in-flight handler(s)", len(inflight))
     await drain_inflight()
@@ -420,22 +302,37 @@ async def supervise(*coros):
             task.result()
             raise RuntimeError("A worker service stopped unexpectedly")
 
-async def main():
-    log.info("Starting Telethon + Telegram Bot...")
-    READY_FILE.unlink(missing_ok=True)
-    
-    # Verify Binance connection
-    try:
-        balance = await binance.futures_account_balance()
-        log.info("✅ Binance connection verified.")
-        # Attempt to log USDT balance if available
-        usdt_balance = next((b for b in balance if b['asset'] == 'USDT'), None)
-        if usdt_balance:
-            log.info(f"💰 USDT Balance: {usdt_balance['balance']}")
-    except Exception as e:
-        log.error(f"❌ Binance connection failed: {e}")
+async def load_db_config():
+    global settings
+    latest = merge(env_settings, await fetch_config(env_settings.CONFIG_DATABASE_URL))
+    changed = sorted(key for key in CONFIG_KEYS if getattr(latest, key) != getattr(settings, key))
+    if changed:
+        settings = latest
+        log.info("CONFIG_LOADED %s", {key: getattr(latest, key) for key in changed})
 
-    await supervise(run_telethon(), run_bot())
+async def watch_db_config():
+    """Follow blue.config. The last good settings stay in use while it is unreachable or invalid."""
+    last_problem = None
+    while True:
+        await asyncio.sleep(CONFIG_REFRESH_SECONDS)
+        try:
+            await load_db_config()
+            last_problem = None
+        except Exception as exc:
+            problem = f"{type(exc).__name__}: {exc}"
+            if problem != last_problem:
+                log.error("CONFIG_REFRESH_FAILED keeping the current settings: %s", problem)
+            last_problem = problem
+
+async def main():
+    log.info("Starting Telethon...")
+    READY_FILE.unlink(missing_ok=True)
+    services = [run_telethon()]
+    if env_settings.CONFIG_DATABASE_URL:
+        # At start there are no good settings to fall back on, so a failure stops the worker.
+        await load_db_config()
+        services.append(watch_db_config())
+    await supervise(*services)
 
 if __name__ == "__main__":
     asyncio.run(main())
