@@ -13,9 +13,6 @@ os.environ.update(
     TG_API_HASH="test",
     READY_FILE=f"{_tmp.name}/ready",
     FORWARD_SOURCE_IDS="-1001",
-    FORWARD_SOURCE_IDS="-2002",
-    FORWARD_ROUTE_MAP='{"-2002": "-1001"}',
-    TCE_SIGNAL_TARGET="@tce_bot",
 )
 
 from app import main as worker  # noqa: E402
