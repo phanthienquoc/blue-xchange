@@ -1,6 +1,7 @@
 import asyncio
 import os
 import signal
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from telethon import TelegramClient, events
@@ -8,6 +9,7 @@ from telethon import TelegramClient, events
 from app.config import load_settings
 from app.db_config import CONFIG_KEYS, fetch_config, merge
 from app.logger import setup_logger
+from app.history_export import ExportError, find_chat, read_history, write_files
 from app.parser import parse_signal
 from app.history_clone import HistoryClone
 
@@ -30,6 +32,9 @@ SHUTDOWN_DRAIN_SECONDS = 45
 
 # Copies that must finish before the process exits, so a deploy drops none.
 inflight: set[asyncio.Task] = set()
+
+# One export at a time: they share the Telegram request limit with the copies.
+export_lock = asyncio.Lock()
 
 
 def track_inflight() -> None:
@@ -170,6 +175,40 @@ async def forward_all_messages(event):
             event.chat_id,
             getattr(event.message, "id", None),
         )
+
+# Only the account owner can write in Saved Messages. Doing the export here, and not in a second
+# process, keeps the session in one place.
+@client.on(events.NewMessage(outgoing=True, chats="me", pattern=r"^/export(?:\s+(\S+))?\s*$"))
+async def export_history(event):
+    name = event.pattern_match.group(1)
+    if not name:
+        await event.reply("Cách dùng: /export @tên_channel, hoặc link t.me, hoặc ID")
+        return
+    if export_lock.locked():
+        await event.reply("Đang xuất một channel khác. Đợi xong rồi gửi lại nhé.")
+        return
+    async with export_lock:
+        status = await event.reply("Đang đọc lịch sử…")
+        try:
+            chat = await find_chat(client, name)
+            rows = await read_history(
+                client, chat, lambda count: status.edit(f"Đang đọc lịch sử… {count} tin")
+            )
+            if not rows:
+                raise ExportError("Channel này chưa có tin nào.")
+            title = getattr(chat, "title", None) or name
+            with tempfile.TemporaryDirectory() as directory:
+                files = write_files(
+                    Path(directory), getattr(chat, "username", None) or str(chat.id), title, rows
+                )
+                await client.send_file("me", files, caption=f"{title}: {len(rows)} tin")
+            await status.edit("Xuất xong.")
+            log.info("HISTORY_EXPORTED chat_id=%s messages=%s", chat.id, len(rows))
+        except ExportError as exc:
+            await status.edit(str(exc))
+        except Exception:
+            log.exception("HISTORY_EXPORT_FAILED chat=%s", name)
+            await status.edit("Xuất bị lỗi. Xem log HISTORY_EXPORT_FAILED.")
 
 async def notify_startup_targets():
     """Notify all routing target chats that the app has started."""

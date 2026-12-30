@@ -1,9 +1,11 @@
 import asyncio
 import os
+import re
 import signal
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 _tmp = tempfile.TemporaryDirectory()
@@ -16,6 +18,8 @@ os.environ.update(
 )
 
 from app import main as worker  # noqa: E402
+
+worker_client = worker.client
 
 
 
@@ -92,3 +96,29 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExportCommandTest(unittest.IsolatedAsyncioTestCase):
+    async def test_export_sends_both_files_to_saved_messages(self):
+        event = AsyncMock()
+        event.pattern_match = re.match(r"^/export(?:\s+(\S+))?", "/export @x")
+        chat = SimpleNamespace(id=5, title="T", username="x")
+        rows = [{"id": 1, "date": "2026-12-23T00:00:00+00:00", "text": "a", "html": "a",
+                 "media": None, "reply_to": None, "link": None}]
+        sent = []
+
+        async def send_file(target, files, caption):
+            sent.append((target, [file.name for file in files], all(file.exists() for file in files)))
+
+        with patch.object(worker, "client", AsyncMock(send_file=send_file)), \
+                patch.object(worker, "find_chat", AsyncMock(return_value=chat)), \
+                patch.object(worker, "read_history", AsyncMock(return_value=rows)):
+            await worker.export_history(event)
+        self.assertEqual(sent, [("me", ["x.html", "x.json"], True)])
+
+    def test_export_listens_only_to_own_saved_messages(self):
+        builders = [event for callback, event in worker_client.list_event_handlers()
+                    if callback is worker.export_history]
+        self.assertEqual(len(builders), 1)
+        self.assertTrue(builders[0].outgoing)
+        self.assertEqual(builders[0].chats, "me")
