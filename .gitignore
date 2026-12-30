@@ -47,3 +47,4 @@ test_sdk.py
 
 # Data Session
 data
+.venv-rag/

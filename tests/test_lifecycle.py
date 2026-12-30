@@ -116,9 +116,42 @@ class ExportCommandTest(unittest.IsolatedAsyncioTestCase):
             await worker.export_history(event)
         self.assertEqual(sent, [("me", ["x.html", "x.json"], True)])
 
-    def test_export_listens_only_to_own_saved_messages(self):
-        builders = [event for callback, event in worker_client.list_event_handlers()
-                    if callback is worker.export_history]
-        self.assertEqual(len(builders), 1)
-        self.assertTrue(builders[0].outgoing)
-        self.assertEqual(builders[0].chats, "me")
+    async def test_index_then_ask(self):
+        event = AsyncMock()
+        status = event.reply.return_value
+        event.pattern_match = re.match(r"^/index(?:\s+(\S+))?", "/index @x")
+        chat = SimpleNamespace(id=5, title="T", username="x")
+        seen = []
+
+        async def build_index(path):
+            seen.append(path.read_text(encoding="utf-8"))
+            return "ok"
+
+        with patch.object(worker, "find_chat", AsyncMock(return_value=chat)), \
+                patch.object(worker, "read_history", AsyncMock(return_value=[])), \
+                patch.object(worker, "build_index", build_index):
+            await worker.index_history(event)
+        self.assertIn('"messages"', seen[0])
+        self.assertIn("/ask", status.edit.await_args.args[0])
+
+        event.pattern_match = re.match(r"^/ask(?:\s+([\s\S]+))?$", "/ask dòng 1\ndòng 2")
+        with patch.object(worker, "ask", AsyncMock(return_value="*trả lời*")) as ask:
+            await worker.answer_question(event)
+        ask.assert_awaited_once_with("dòng 1\ndòng 2")
+        status.edit.assert_awaited_with("*trả lời*", parse_mode=None, link_preview=False)
+
+    async def test_commands_do_not_run_at_the_same_time(self):
+        event = AsyncMock()
+        event.pattern_match = re.match(r"^/ask(?:\s+([\s\S]+))?$", "/ask a")
+        async with worker.command_lock:
+            with patch.object(worker, "ask", AsyncMock()) as ask:
+                await worker.answer_question(event)
+        ask.assert_not_awaited()
+        event.reply.assert_awaited_once_with(worker.BUSY)
+
+    def test_commands_listen_only_to_own_saved_messages(self):
+        for command in (worker.export_history, worker.index_history, worker.answer_question):
+            builders = [event for callback, event in worker_client.list_event_handlers() if callback is command]
+            self.assertEqual(len(builders), 1)
+            self.assertTrue(builders[0].outgoing)
+            self.assertEqual(builders[0].chats, "me")
