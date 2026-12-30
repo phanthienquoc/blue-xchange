@@ -14,7 +14,6 @@ CONFIG_KEYS = frozenset({
     "TRADING_SOURCE_ID", "TRADING_TARGET_ID", "KNOWLEDGE_TARGET_ID", "GENERAL_FORWARD_ID",
     "KNOWLEDGE_SOURCE_IDS", "KNOWLEDGE_KEYWORDS",
     "FORWARD_SOURCE_IDS", "FORWARD_ROUTE_MAP",
-    "SIGNAL_SOURCE_IDS", "TCE_SIGNAL_TARGET",
     "ENABLE_HISTORY_CLONE", "HISTORY_CLONE_SOURCE_IDS", "HISTORY_CLONE_DRY_RUN",
     "HISTORY_CLONE_MIN_DELAY_SECONDS", "HISTORY_CLONE_MAX_DELAY_SECONDS",
 })
@@ -39,7 +38,7 @@ def merge(base: Settings, values: dict) -> Settings:
         raise ValueError(f"keys not allowed in blue.config: {', '.join(unknown)}")
     values = dict(values)
     # Chat IDs are text in Settings, but numbers are the natural way to write them in JSON.
-    for key in (*CHAT_ID_KEYS, "TCE_SIGNAL_TARGET"):
+    for key in CHAT_ID_KEYS:
         if isinstance(values.get(key), int):
             values[key] = str(values[key])
     if isinstance(values.get("FORWARD_ROUTE_MAP"), dict):

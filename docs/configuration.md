@@ -15,14 +15,12 @@ A key in the table overrides the environment variable of the same name. Without
 Edit the table in the Supabase dashboard (schema `blue`) or with SQL. `value` is JSON:
 
 ```sql
-insert into blue.config (key, value) values ('TCE_SIGNAL_TARGET', '"@your_tce_bot"')
+insert into blue.config (key, value) values ('FORWARD_SOURCE_IDS', '[-1001404005753, -1001685845137]')
 on conflict (key) do update set value = excluded.value;
 ```
 
 | Key | Example |
 | --- | --- |
-| `SIGNAL_SOURCE_IDS` | `[-1006047570088]` |
-| `TCE_SIGNAL_TARGET` | `"@your_tce_bot"` |
 | `FORWARD_SOURCE_IDS` | `[-1001404005753, -1001685845137]` |
 | `FORWARD_ROUTE_MAP` | `{"-1001685845137": "-1006047570088"}` |
 | `KNOWLEDGE_SOURCE_IDS`, `KNOWLEDGE_KEYWORDS` | `[-100123]`, `["fed", "cpi"]` |

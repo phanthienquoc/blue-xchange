@@ -7,7 +7,7 @@ Telethon copies incoming messages from explicitly allowlisted source chats into 
 - FORWARD_SOURCE_IDS is the mandatory forwarding allowlist. An empty list disables forwarding.
 - Messages from chats outside that list are ignored, even if they contain a trading signal or a knowledge keyword.
 - This service only copies Telegram content. It has no Binance access and places no orders.
-- Orders are placed only by TCE-dashboard, which receives signals from this service. See section 6.
+- Orders are placed only by TCE-dashboard, which reads the destination channel. See section 6.
 - Never put secrets in source control. Configure environment variables in the deployment secret store or .env.
 
 ## 3. Configuration
@@ -69,42 +69,12 @@ Run once with `HISTORY_CLONE_DRY_RUN=true` to inspect the workload. Then set it 
 4. Route remaining allowlisted messages to GENERAL_FORWARD_ID.
 5. If the selected destination is unset, skip and log; never fall through to another destination.
 
-## 6. Sending signals to TCE-dashboard
-Blue reads new posts in the chosen channels, keeps only complete gold signals and sends them to TCE as:
+## 6. Signals for TCE-dashboard
+Blue copies posts into XAU Trading Signal (`@mrQTradingHub`, `-1006047570088`). TCE's own signal bot is an
+administrator of that channel, reads the text posts there, places the orders and reacts to the post.
 
-```text
-XAUUSD BUY
-ENTRY 4297
-TP 4310
-SL 4290
-```
-
-Orders, quantity, SL/TP placement and the emergency stop belong to TCE.
-
-- SIGNAL_SOURCE_IDS: channels to read signals from. Empty turns this off. In production this is only XAU Trading
-  Signal (`-1006047570088`). Do not add the channel it is copied from: each signal would be sent twice.
-- TCE_SIGNAL_TARGET: the TCE bot (`@name`, recommended) or the ID of the channel it reads.
-
-Rules:
-- Entry zone: the lowest price for BUY, the highest for SELL. `4872_75` means 4872-4875.
-- With several TPs the second one is used.
-- Only text messages count. Photos, files and their captions are skipped.
-- Skipped with a `SIGNAL_SKIPPED` log line: other symbols, replies, updates such as "TP1 hit", missing or
-  inconsistent prices, posts older than 5 minutes.
-- Copying (`FORWARD_ROUTE_MAP`) is independent of this. A history backfill never sends signals to TCE.
-
-Setup:
-1. From the Telegram account Blue uses, open the TCE bot and send any message. It answers with a chat ID.
-2. Set that chat ID as the bot's allowed chat in TCE, on the environment that has the Binance key.
-3. Set the two variables and restart Blue:
-
-   ```dotenv
-   SIGNAL_SOURCE_IDS=-1006047570088
-   TCE_SIGNAL_TARGET=@your_tce_bot
-   ```
-
-When a channel is used instead, the TCE bot must be its administrator. Do not use XAU
-Trading Signal itself: TCE would then read every post there, including backfilled ones.
+Keep `ENABLE_HISTORY_CLONE=false` while the TCE bot is in the channel. A backfill, and any restart with it enabled,
+posts old signals as new messages, and TCE would trade them.
 
 ## 7. Validation checklist
 - [ ] History clone is disabled by default.

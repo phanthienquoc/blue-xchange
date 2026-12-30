@@ -3,9 +3,7 @@ import os
 import signal
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 _tmp = tempfile.TemporaryDirectory()
@@ -14,24 +12,19 @@ os.environ.update(
     TG_API_ID="1",
     TG_API_HASH="test",
     READY_FILE=f"{_tmp.name}/ready",
-    SIGNAL_SOURCE_IDS="-1001",
+    FORWARD_SOURCE_IDS="-1001",
     FORWARD_SOURCE_IDS="-2002",
     FORWARD_ROUTE_MAP='{"-2002": "-1001"}',
     TCE_SIGNAL_TARGET="@tce_bot",
 )
 
-from telethon.tl.types import MessageMediaWebPage  # noqa: E402
-
 from app import main as worker  # noqa: E402
 
-SIGNAL = "GOLD BUY 4300-4297\nTP1 4305\nTP2 4310\nSL 4290"
-TO_TCE = "XAUUSD BUY\nENTRY 4297\nTP 4310\nSL 4290"
 
 
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         worker.inflight.clear()
-        worker.relayed.clear()
         self.client = AsyncMock()
         patcher = patch.object(worker, "client", self.client)
         patcher.start()
@@ -77,59 +70,12 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.client.start.assert_not_called()
         self.assertFalse(Path(os.environ["READY_FILE"]).exists())
 
-    def post(self, chat_id=-1001, age=0, is_reply=False, media=None, text=SIGNAL):
-        date = datetime.now(timezone.utc) - timedelta(seconds=age)
-        return SimpleNamespace(chat_id=chat_id, raw_text=text, message=SimpleNamespace(
-            id=1, is_reply=is_reply, date=date, media=media, message=text,
-            entities=None, photo=media, document=None,
-        ))
-
-    async def test_a_signal_from_the_channel_goes_to_tce_once(self):
-        for _ in range(2):
-            await worker.on_signal_post(self.post())
-        self.client.send_message.assert_awaited_once_with("@tce_bot", TO_TCE)
-
-    async def test_a_link_preview_is_still_text(self):
-        await worker.on_signal_post(self.post(media=MessageMediaWebPage(webpage=None)))
-        self.client.send_message.assert_awaited_once()
-
-    async def test_everything_else_is_skipped(self):
-        for case in (
-            {"chat_id": -1002}, {"age": 600}, {"is_reply": True}, {"text": "good morning"},
-            {"media": "photo"}, {"text": ""},
-        ):
-            with self.subTest(case=case):
-                worker.relayed.clear()
-                await worker.on_signal_post(self.post(**case))
-                self.client.send_message.assert_not_called()
-
-    async def test_a_signal_this_service_copies_into_the_channel_is_sent_too(self):
-        await worker.forward_all_messages(self.post(chat_id=-2002))
-        calls = [call.args for call in self.client.send_message.await_args_list]
-        self.assertEqual(calls, [(-1001, SIGNAL), ("@tce_bot", TO_TCE)])
-
-    async def test_a_copied_photo_is_not_a_signal(self):
-        await worker.forward_all_messages(self.post(chat_id=-2002, media="photo"))
-        self.client.send_file.assert_awaited_once()
-        self.client.send_message.assert_not_called()
-
-    async def test_backfilled_posts_are_never_sent(self):
-        with patch.object(worker, "history_clone", SimpleNamespace(should_buffer=lambda source: source == -2002)):
-            await worker.on_signal_post(self.post())
-        self.client.send_message.assert_not_called()
-
-    async def test_a_failed_send_is_not_repeated(self):
-        self.client.send_message.side_effect = RuntimeError("network")
-        for _ in range(2):
-            await worker.on_signal_post(self.post())
-        self.client.send_message.assert_awaited_once()
-
     async def test_config_changes_apply_live_and_bad_ones_are_ignored(self):
-        answers = [{"SIGNAL_SOURCE_IDS": [-7]}, OSError("down"), {"SIGNAL_SOURCE_IDS": "bad"}, {}]
+        answers = [{"FORWARD_SOURCE_IDS": [-7]}, OSError("down"), {"FORWARD_SOURCE_IDS": "bad"}, {}]
         seen = []
 
         async def fetch(_url):
-            seen.append(worker.settings.SIGNAL_SOURCE_IDS)
+            seen.append(worker.settings.FORWARD_SOURCE_IDS)
             if not answers:
                 raise asyncio.CancelledError
             answer = answers.pop(0)

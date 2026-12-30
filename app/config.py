@@ -18,8 +18,6 @@ class Settings(BaseModel):
     KNOWLEDGE_KEYWORDS: list[str] = []
     FORWARD_SOURCE_IDS: list[int] = []
     FORWARD_ROUTE_MAP: dict[str, str] = {}
-    SIGNAL_SOURCE_IDS: list[int] = []
-    TCE_SIGNAL_TARGET: Optional[str] = None
     HISTORY_CLONE_SOURCE_IDS: list[int] = []
     ENABLE_HISTORY_CLONE: bool = False
     HISTORY_CLONE_MIN_DELAY_SECONDS: float = 2.0
@@ -94,8 +92,6 @@ def load_settings() -> Settings:
         KNOWLEDGE_KEYWORDS=knowledge_keywords,
         FORWARD_SOURCE_IDS=forward_source_ids,
         FORWARD_ROUTE_MAP=forward_route_map,
-        SIGNAL_SOURCE_IDS=parse_chat_ids(os.getenv("SIGNAL_SOURCE_IDS", "")),
-        TCE_SIGNAL_TARGET=os.getenv("TCE_SIGNAL_TARGET", "").strip() or None,
         HISTORY_CLONE_SOURCE_IDS=history_clone_source_ids,
         ENABLE_HISTORY_CLONE=os.getenv("ENABLE_HISTORY_CLONE", "false").strip().lower() == "true",
         HISTORY_CLONE_MIN_DELAY_SECONDS=float(os.getenv("HISTORY_CLONE_MIN_DELAY_SECONDS", "2")),
