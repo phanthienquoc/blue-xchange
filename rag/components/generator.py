@@ -1,4 +1,4 @@
-from google import genai
+import openai
 from pydantic import BaseModel, Field, ValidationError
 
 from rag.types import Answer, Passage
@@ -25,6 +25,11 @@ Read one after the other, the statements must form a natural text. Do not write 
 NO_CONTEXT = "Không tìm thấy bài viết nào liên quan."
 
 
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+# On the free tier: 500 requests a day. gemini-helium and gemini-3.8-flash allow 20.
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+
 class Statement(BaseModel):
     text: str = Field(description="One claim, as a full sentence.")
     sources: list[int] = Field(description="Ids of the posts that say this. Empty if no post does.")
@@ -38,42 +43,43 @@ class GenerationError(Exception):
     pass
 
 
-class GeminiGenerator:
-    """Answers with Gemini, which names the posts behind each statement."""
+class ChatGenerator:
+    """Answers with a model behind an OpenAI-compatible chat API. Gemini is the default.
 
-    def __init__(self, model: str = "gemini-helium", thinking: str = "high", client: genai.Client | None = None):
-        # Without an argument the client reads GEMINI_API_KEY.
-        self.client = client or genai.Client()
+    The model names the posts behind each statement.
+    """
+
+    def __init__(self, client: openai.OpenAI, model: str = DEFAULT_MODEL, effort: str = "high"):
+        self.client = client
         self.model = model
-        self.thinking = thinking
+        self.effort = effort
 
     def answer(self, question: str, passages: list[Passage]) -> Answer:
         if not passages:
             return Answer(NO_CONTEXT)
         try:
-            interaction = self.client.interactions.create(
+            response = self.client.chat.completions.parse(
                 model=self.model,
-                system_instruction=SYSTEM,
-                input=to_prompt(question, passages),
-                generation_config={"thinking_level": self.thinking, "max_output_tokens": 16000},
-                response_format={"type": "text", "mime_type": "application/json", "schema": Reply.model_json_schema()},
-                # Google keeps interactions for later turns by default; nothing here continues one.
-                store=False,
-                timeout=120,
+                reasoning_effort=self.effort,
+                max_completion_tokens=16000,
+                messages=[
+                    {"role": "system", "content": SYSTEM},
+                    {"role": "user", "content": to_prompt(question, passages)},
+                ],
+                response_format=Reply,
             )
-        except Exception as exc:  # the SDK's error classes for this API are private
-            raise GenerationError(f"Gemini request failed: {exc}") from exc
-        if interaction.status != "completed":
-            raise GenerationError(f"Gemini stopped early: {interaction.status}")
-        try:
-            reply = Reply.model_validate_json(interaction.output_text or "")
-        except ValidationError as exc:
-            raise GenerationError("Gemini did not return the requested format") from exc
-        answer = to_answer(reply, passages)
-        if usage := interaction.usage:
-            answer.usage = {
-                "input": usage.total_input_tokens, "output": usage.total_output_tokens, "thinking": usage.total_thought_tokens
-            }
+        except openai.RateLimitError as exc:
+            raise GenerationError(f"The request limit of {self.model} is used up. Try again in a minute, or tomorrow.") from exc
+        except openai.InternalServerError as exc:
+            raise GenerationError(f"{self.model} is overloaded. Try again in a moment.") from exc
+        except (openai.OpenAIError, ValidationError) as exc:
+            raise GenerationError(f"The model request failed: {exc}") from exc
+        choice = response.choices[0]
+        if choice.finish_reason != "stop" or not choice.message.parsed:
+            raise GenerationError(f"The model gave no usable answer: {choice.finish_reason}")
+        answer = to_answer(choice.message.parsed, passages)
+        if response.usage:
+            answer.usage = {"input": response.usage.prompt_tokens, "total": response.usage.total_tokens}
         return answer
 
 

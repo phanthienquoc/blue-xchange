@@ -3,9 +3,11 @@ import os
 import sys
 from pathlib import Path
 
+import openai
+
 from rag import evaluate
 from rag.components.embedder import FastEmbedder
-from rag.components.generator import GeminiGenerator, GenerationError
+from rag.components.generator import DEFAULT_MODEL, GEMINI_URL, ChatGenerator, GenerationError
 from rag.components.loader import TelegramExportLoader
 from rag.pipeline import SEARCH_LIMIT, default_retriever, index_pipeline, open_store, rag_pipeline
 from rag.types import Answer
@@ -29,7 +31,7 @@ def main() -> int:
     search.add_argument("question")
     ask = commands.add_parser("ask", help="answer with sources; without a question, ask repeatedly")
     ask.add_argument("question", nargs="?")
-    ask.add_argument("--model", default="gemini-helium")
+    ask.add_argument("--model", default=DEFAULT_MODEL)
     commands.add_parser("eval", help="measure search on rag/eval/retrieval.jsonl")
     args = parser.parse_args()
 
@@ -52,10 +54,12 @@ def main() -> int:
         for name, value in evaluate.evaluate(default_retriever(store, embedder), evaluate.load_questions()).items():
             print(f"{name}: {value:.2f}" if isinstance(value, float) else f"{name}: {value}")
     else:
-        if not (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")):
+        key = os.getenv("GEMINI_API_KEY")
+        if not key:
             print("Set GEMINI_API_KEY to ask questions. search and eval work without it.", file=sys.stderr)
             return 1
-        pipeline = rag_pipeline(store, embedder, GeminiGenerator(args.model))
+        client = openai.OpenAI(api_key=key, base_url=GEMINI_URL, timeout=120, max_retries=4)
+        pipeline = rag_pipeline(store, embedder, ChatGenerator(client, args.model))
         try:
             if args.question:
                 show(pipeline.ask(args.question))

@@ -5,10 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import openai
 
 from rag.components.chunker import PostChunker
 from rag.components.context import NeighbourContext
-from rag.components.generator import NO_CONTEXT, GeminiGenerator, GenerationError
+from rag.components.generator import NO_CONTEXT, ChatGenerator, GenerationError, Reply
 from rag.components.loader import TelegramExportLoader
 from rag.components.retrievers import HybridRetriever, KeywordRetriever, VectorRetriever
 from rag.components.store import SqliteStore, words
@@ -117,16 +118,19 @@ class ComponentTest(unittest.TestCase):
         self.assertEqual([(p.posts[0].id, p.posts[-1].id) for p in passages], [(14, 17), (2, 6)])
 
 
-class FakeGemini:
-    def __init__(self, statements=(), status="completed", text=None):
+class FakeChat:
+    def __init__(self, statements=None, finish_reason="stop", error=None):
         self.requests = []
-        self.reply = SimpleNamespace(
-            status=status, usage=None, output_text=text if text is not None else json.dumps({"statements": statements})
-        )
-        self.interactions = SimpleNamespace(create=self.create)
+        self.error = error
+        parsed = None if statements is None else Reply(statements=statements)
+        choice = SimpleNamespace(finish_reason=finish_reason, message=SimpleNamespace(parsed=parsed))
+        self.reply = SimpleNamespace(choices=[choice], usage=None)
+        self.chat = SimpleNamespace(completions=SimpleNamespace(parse=self.parse))
 
-    def create(self, **request):
+    def parse(self, **request):
         self.requests.append(request)
+        if self.error:
+            raise self.error
         return self.reply
 
 
@@ -134,27 +138,26 @@ class GeneratorTest(unittest.TestCase):
     passages = [Passage((Post(1, "d", "a"),)), Passage((Post(5, "d", "b"), Post(6, "d", "c")))]
 
     def test_sources_are_numbered_and_unknown_ids_dropped(self):
-        client = FakeGemini([{"text": "Một.", "sources": [6, 6, 999]}, {"text": "Hai.", "sources": [1, 6]}, {"text": "Ba.", "sources": []}])
-        answer = GeminiGenerator(client=client).answer("q", self.passages)
+        client = FakeChat([{"text": "Một.", "sources": [6, 6, 999]}, {"text": "Hai.", "sources": [1, 6]}, {"text": "Ba.", "sources": []}])
+        answer = ChatGenerator(client).answer("q", self.passages)
         self.assertEqual(answer.text, "Một.[1] Hai.[2][1] Ba.")
         self.assertEqual([source.id for source in answer.sources], [6, 1])
 
     def test_no_passages_means_no_model_call(self):
-        client = FakeGemini()
-        self.assertEqual(GeminiGenerator(client=client).answer("q", []).text, NO_CONTEXT)
+        client = FakeChat()
+        self.assertEqual(ChatGenerator(client).answer("q", []).text, NO_CONTEXT)
         self.assertEqual(client.requests, [])
 
-    def test_cut_off_or_malformed_reply_is_an_error(self):
-        for client in (FakeGemini(status="incomplete"), FakeGemini(text="{"), FakeGemini(text="")):
+    def test_cut_off_empty_or_failed_reply_is_an_error(self):
+        for client in (FakeChat([], finish_reason="length"), FakeChat(None), FakeChat(error=openai.OpenAIError("x"))):
             with self.assertRaises(GenerationError):
-                GeminiGenerator(client=client).answer("q", self.passages)
+                ChatGenerator(client).answer("q", self.passages)
 
-    def test_whole_pipeline_sends_the_right_post_and_stores_nothing(self):
+    def test_whole_pipeline_sends_the_right_post(self):
         store, embedder = indexed()
-        client = FakeGemini()
-        rag_pipeline(store, embedder, GeminiGenerator(client=client)).ask("tồn kho nhà đất")
-        self.assertIn(f"[3] {POSTS[2].text}", client.requests[0]["input"])
-        self.assertIs(client.requests[0]["store"], False)
+        client = FakeChat([])
+        rag_pipeline(store, embedder, ChatGenerator(client)).ask("tồn kho nhà đất")
+        self.assertIn(f"[3] {POSTS[2].text}", client.requests[0]["messages"][1]["content"])
 
 
 class EvaluateTest(unittest.TestCase):
