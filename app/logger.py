@@ -5,4 +5,4 @@ def setup_logger(level: str = "INFO"):
         level=getattr(logging, level.upper(), logging.INFO),
         format="%(asctime)s | %(levelname)s | %(message)s",
     )
-    return logging.getLogger("tg-signal-binance")
+    return logging.getLogger("blue-xchange")

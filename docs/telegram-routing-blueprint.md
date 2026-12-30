@@ -6,8 +6,8 @@ Telethon copies incoming messages from explicitly allowlisted source chats into 
 ## 2. Safety boundaries
 - FORWARD_SOURCE_IDS is the mandatory forwarding allowlist. An empty list disables forwarding.
 - Messages from chats outside that list are ignored, even if they contain a trading signal or a knowledge keyword.
-- The forwarding handler only copies Telegram content. It does not call the signal execution handler or Binance.
-- Binance execution is separately gated by ENABLE_TRADE_EXECUTION=true and a non-empty TRADE_EXECUTION_SOURCE_IDS allowlist. Both are required; execution defaults to disabled.
+- This service only copies Telegram content. It has no Binance access and places no orders.
+- Orders are placed only by TCE-dashboard, which receives signals from this service. See section 6.
 - Never put secrets in source control. Configure environment variables in the deployment secret store or .env.
 
 ## 3. Configuration
@@ -21,8 +21,6 @@ Telethon copies incoming messages from explicitly allowlisted source chats into 
 - TRADING_SOURCE_ID: optional source routed to the trading destination.
 - KNOWLEDGE_SOURCE_IDS: optional source IDs routed to knowledge.
 - KNOWLEDGE_KEYWORDS: optional keywords used only to classify already-allowlisted messages.
-- ENABLE_TRADE_EXECUTION: explicit opt-in; defaults to false.
-- TRADE_EXECUTION_SOURCE_IDS: separate allowlist for Binance signal execution. No fallback to admin IDs or hard-coded chat IDs.
 - ENABLE_HISTORY_CLONE: opt-in one-time initial history backfill at Telethon startup; defaults to false.
 - HISTORY_CLONE_SOURCE_IDS: sources to backfill; defaults to FORWARD_SOURCE_IDS when unset.
 - HISTORY_CLONE_MIN_DELAY_SECONDS / HISTORY_CLONE_MAX_DELAY_SECONDS: sequential outbound pacing window (defaults 2–4 seconds). This is conservative pacing, not a way to evade Telegram limits.
@@ -34,8 +32,6 @@ Deployment value for the two supplied sources (set in the VPS `.env`, not commit
 
 ```dotenv
 FORWARD_SOURCE_IDS=-1001404005753,-1001685845137
-ENABLE_TRADE_EXECUTION=false
-TRADE_EXECUTION_SOURCE_IDS=
 ```
 
 History clone deployment example (enable only after checking that the connected account may republish the source content):
@@ -48,8 +44,6 @@ HISTORY_CLONE_MIN_DELAY_SECONDS=2
 HISTORY_CLONE_MAX_DELAY_SECONDS=4
 HISTORY_CLONE_DB_PATH=/data/history_clone.sqlite3
 HISTORY_CLONE_DRY_RUN=true
-ENABLE_TRADE_EXECUTION=false
-TRADE_EXECUTION_SOURCE_IDS=
 ```
 
 Run once with `HISTORY_CLONE_DRY_RUN=true` to inspect the workload. Then set it to false and restart the service to start the backfill. The worker captures a latest-message boundary per source, copies oldest-to-newest, stores a SQLite checkpoint after each processed message, and resumes after restart. While backfill is active, realtime messages are queued in the same SQLite database; after all source histories complete, queued messages are drained by Telegram message date before direct realtime forwarding resumes. Keep the existing `./data:/data` volume so both checkpoints and the live queue survive container replacement. After the backfill completes, set `ENABLE_HISTORY_CLONE=false`; realtime allowlisted copying remains separate.
@@ -73,6 +67,36 @@ Run once with `HISTORY_CLONE_DRY_RUN=true` to inspect the workload. Then set it 
 4. Route remaining allowlisted messages to GENERAL_FORWARD_ID.
 5. If the selected destination is unset, skip and log; never fall through to another destination.
 
+## 6. Sending signals to TCE-dashboard
+Blue reads new posts in the chosen channels, keeps only complete gold signals and sends them to TCE as:
+
+```text
+XAUUSD BUY
+ENTRY 4297
+TP 4310
+SL 4290
+```
+
+Orders, quantity, SL/TP placement and the emergency stop belong to TCE.
+
+- SIGNAL_SOURCE_IDS: channels to read signals from. Empty turns this off.
+- TCE_SIGNAL_TARGET: the TCE bot (`@name`, recommended) or the ID of the channel it reads.
+
+Rules:
+- Entry zone: the lowest price for BUY, the highest for SELL. `4872_75` means 4872-4875.
+- With several TPs the second one is used.
+- Skipped with a `SIGNAL_SKIPPED` log line: other symbols, replies, updates such as "TP1 hit", missing or
+  inconsistent prices, posts older than 5 minutes.
+- Copying (`FORWARD_ROUTE_MAP`) is independent of this. A history backfill never sends signals to TCE.
+
+Setup:
+1. From the Telegram account Blue uses, open the TCE bot and send any message. It answers with a chat ID.
+2. Set that chat ID as the bot's allowed chat in TCE, on the environment that has the Binance key.
+3. Set the two variables above and restart Blue.
+
+When a channel is used instead, the TCE bot must be its administrator. Do not use a channel that also receives
+copies or a backfill: TCE would trade every signal posted there, including old ones.
+
 ## 7. Validation checklist
 - [ ] History clone is disabled by default.
 - [ ] Dry run performs no sends and does not advance checkpoints.
@@ -82,11 +106,8 @@ Run once with `HISTORY_CLONE_DRY_RUN=true` to inspect the workload. Then set it 
 - [ ] A failed queue item remains pending and blocks newer realtime sends until retry succeeds or the message is resolved.
 - [ ] Restart resumes from the persistent per-source checkpoint.
 - [ ] Telegram FloodWait is respected; no rapid retry loop.
-- [ ] History clone has no Binance execution calls.
 - [ ] Empty forwarding allowlist disables forwarding.
 - [ ] Non-allowlisted chat messages are ignored.
 - [ ] Allowlisted text is copied with formatting.
 - [ ] Allowlisted photo/document media and captions are copied.
 - [ ] Missing destination causes a safe skip.
-- [ ] Forwarding path contains no Binance execution calls.
-- [ ] Binance execution remains disabled unless explicitly enabled and separately allowlisted.

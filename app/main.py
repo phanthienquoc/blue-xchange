@@ -1,16 +1,15 @@
 import asyncio
 import os
 import signal
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from telethon import TelegramClient, events
 
 from app.config import load_settings
 from app.logger import setup_logger
 from app.parser import parse_signal
-from app.binance_client import BinanceFutures
-from app.bot_server import build_bot_app
 from app.history_clone import HistoryClone
+from app.signal_relay import NotASignal, to_tce_signal
 
 settings = load_settings()
 log = setup_logger(settings.LOG_LEVEL)
@@ -25,10 +24,11 @@ READY_FILE = Path(os.getenv("READY_FILE", "/tmp/blue-ready"))
 # Must stay below terminationGracePeriodSeconds / stop_grace_period (60s).
 SHUTDOWN_DRAIN_SECONDS = 45
 
-# Handler tasks that must finish before the process exits. Killing one between
-# the entry order and its stop-loss would leave an unprotected position.
+# TCE refuses signals older than 10 minutes, but it sees the time of our message.
+MAX_SIGNAL_AGE_SECONDS = 300
+
+# Copies that must finish before the process exits, so a deploy drops none.
 inflight: set[asyncio.Task] = set()
-shutting_down = False
 
 
 def track_inflight() -> None:
@@ -37,21 +37,6 @@ def track_inflight() -> None:
         inflight.add(task)
         task.add_done_callback(inflight.discard)
 
-
-binance = BinanceFutures(
-    api_key=settings.BINANCE_API_KEY,
-    api_secret=settings.BINANCE_API_SECRET,
-    base_url=settings.BINANCE_BASE_URL,
-)
-
-
-def map_symbol(tg_symbol: str) -> str:
-    return settings.SYMBOL_MAP.get(tg_symbol, tg_symbol)
-
-
-def calc_qty(usdt: float, leverage: int, entry_price: float) -> float:
-    notional = usdt * leverage
-    return notional / entry_price
 
 @client.on(events.NewMessage(incoming=True))
 async def forward_all_messages(event):
@@ -123,7 +108,7 @@ async def forward_all_messages(event):
         to_id = int(str(target_id).strip())
         entities = event.message.entities or None
 
-        # Copy the original text/media as a new message. This path never calls Binance.
+        # Copy the original text/media as a new message.
         if event.message.photo or event.message.document:
             try:
                 await client.send_file(
@@ -185,22 +170,34 @@ async def forward_all_messages(event):
             getattr(event.message, "id", None),
         )
 
-async def notify_chats(message: str):
-    """Send message to TG_ADMIN_CHAT_ID and TG_ORDER_CHAT_ID"""
-    chats_to_notify = []
-    if settings.TG_ADMIN_CHAT_ID:
-        chats_to_notify.append(settings.TG_ADMIN_CHAT_ID)
-    if settings.TG_ORDER_CHAT_ID:
-        chats_to_notify.append(settings.TG_ORDER_CHAT_ID)
+@client.on(events.NewMessage(incoming=True))
+async def relay_signal(event):
+    """Send new gold signals from the chosen channels to TCE, which trades them.
 
-    for chat_id in chats_to_notify:
-        try:
-            target_id = chat_id
-            if str(target_id).replace('-', '').isdigit():
-                target_id = int(target_id)
-            await client.send_message(target_id, message)
-        except Exception as e:
-            log.error(f"Failed to send notification to {chat_id}: {e}")
+    Works on live posts only: history backfill never reaches this handler, so an
+    old signal cannot be traded.
+    """
+    target = settings.TCE_SIGNAL_TARGET
+    if not target or event.chat_id not in settings.SIGNAL_SOURCE_IDS:
+        return
+    track_inflight()
+    message_id = event.message.id
+    try:
+        if event.message.is_reply:
+            raise NotASignal("reply to an earlier post")
+        age = (datetime.now(timezone.utc) - event.message.date).total_seconds()
+        if age > MAX_SIGNAL_AGE_SECONDS:
+            raise NotASignal(f"{age:.0f}s old")
+        signal_text = to_tce_signal(event.raw_text or "")
+    except NotASignal as reason:
+        log.info("SIGNAL_SKIPPED source_id=%s message_id=%s reason=%s", event.chat_id, message_id, reason)
+        return
+    try:
+        # Not retried: a second copy could become a second order.
+        await client.send_message(int(target) if target.lstrip("-").isdigit() else target, signal_text)
+        log.info("SIGNAL_SENT_TO_TCE source_id=%s message_id=%s signal=%r", event.chat_id, message_id, signal_text)
+    except Exception:
+        log.exception("SIGNAL_SEND_FAILED source_id=%s message_id=%s", event.chat_id, message_id)
 
 async def notify_startup_targets():
     """Notify all routing target chats that the app has started."""
@@ -229,118 +226,6 @@ async def notify_startup_targets():
         except Exception as e:
             log.error(f"Failed to send startup notification to {target_str}: {e}")
 
-@client.on(events.NewMessage(incoming=True))
-async def on_new_message(event):
-    """Execute trading signals only when explicitly enabled and source-allowlisted."""
-    if not settings.ENABLE_TRADE_EXECUTION:
-        return
-
-    allowed_trade_source_ids = set(settings.TRADE_EXECUTION_SOURCE_IDS or [])
-    if not allowed_trade_source_ids or event.chat_id not in allowed_trade_source_ids:
-        return
-
-
-    text = event.raw_text.strip()
-    if not text:
-        return
-
-    # Try to parse as signal first
-    sig = parse_signal(text)
-    if not sig:
-        return
-    if shutting_down:
-        log.warning("TRADE_SKIPPED_SHUTTING_DOWN source_id=%s", event.chat_id)
-        return
-    track_inflight()
-
-    # If it is a signal, always prepare info
-    symbol = 'XAUUSDT'# map_symbol(sig.symbol)
-    side = sig.side.upper()
-    close_side = "BUY" if side == "SELL" else "SELL"
-    
-    qty = calc_qty(settings.DEFAULT_USDT_PER_TRADE, settings.DEFAULT_LEVERAGE, sig.entry)
-    qty = await binance.round_quantity(symbol, qty)
-    qty = float(f"{qty:.3f}")
-
-    # Determine SL price
-    sl_price = sig.sl
-    if sl_price is None and settings.PLACE_SL_ORDER:
-        if side == "BUY":
-            sl_price = sig.entry - 10
-        else:
-            sl_price = sig.entry + 10
-
-    # Determine TP price
-    tp_price = None
-    if settings.PLACE_TP_ORDERS and sig.tps:
-        idx = settings.TP_INDEX - 1
-        if 0 <= idx < len(sig.tps):
-            tp_price = sig.tps[idx]
-
-    chat = await event.get_chat()
-    chat_info = f"{chat.title if hasattr(chat, 'title') else chat.first_name} (ID: {event.chat_id})"
-    
-    order_info = (
-        f"🌟 *Signal Detected*\n"
-        f"• From: `{chat_info}`\n"
-        f"• Symbol: `{symbol}` ({sig.symbol})\n"
-        f"• Side: `{side}`\n"
-        f"• Entry: `{sig.entry}`\n"
-        f"• SL: `{sl_price if sl_price else 'N/A'}`\n"
-        f"• TP: `{tp_price if tp_price else 'N/A'}`"
-    )
-    
-    # Always notify TG_ORDER_CHAT_ID if it's a signal
-    # if settings.TG_ORDER_CHAT_ID:
-    #     try:
-    #         target_id = settings.TG_ORDER_CHAT_ID
-    #         if str(target_id).replace('-', '').isdigit():
-    #             target_id = int(target_id)
-    #         await client.send_message(target_id, order_info)
-    #         log.info(f"📢 Signal info sent to {settings.TG_ORDER_CHAT_ID}")
-    #     except Exception as e:
-    #         log.error(f"Failed to send order info to order chat: {e}")
-
-    log.info(f"🚀 Executing trade for signal from {chat_info}...")
-    
-    # Notify Admin that execution is starting
-    notify_msg = f"⚡ *Executing Trade*\n" + order_info
-    await notify_chats(notify_msg)
-
-    if qty <= 0:
-        log.error("Invalid qty")
-        return
-
-    # entry order
-    try:
-        r_entry = await binance.market_order(symbol, side, qty)
-        await notify_chats(f"✅ *ENTRY OK*\n`{symbol}` {side} qty `{qty}` price `{r_entry.get('avgPrice', sig.entry)}`")
-    except Exception as e:
-        err_msg = f"❌ *ENTRY FAILED*\n`{symbol}` {side} qty `{qty}` price `\nError: `{e}`"
-        log.error(f"Entry order failed: {e}")
-        await notify_chats(err_msg)
-        return
-
-    # TP
-    if tp_price:
-        try:
-            r_tp = await binance.limit_reduce_only(symbol, close_side, qty, tp_price)
-            log.info(f"TP{settings.TP_INDEX} placed @ {tp_price}: {r_tp}")
-            await notify_chats(f"🎯 *TP{settings.TP_INDEX} Placed*\nPrice: `{tp_price}`")
-        except Exception as e:
-            log.error(f"TP{settings.TP_INDEX} failed @ {tp_price}: {e}")
-            await notify_chats(f"⚠️ *TP{settings.TP_INDEX} Failed*\nError: `{e}`")
-
-    # SL
-    if settings.PLACE_SL_ORDER and sl_price:
-        try:
-            r_sl = await binance.stop_market_reduce_only(symbol, close_side, qty, sl_price)
-            log.info(f"SL placed @ {sl_price}: {r_sl}")
-            await notify_chats(f"🛑 *SL Placed*\nPrice: `{sl_price}`")
-        except Exception as e:
-            log.error(f"SL failed: {e}")
-            await notify_chats(f"⚠️ *SL Failed*\nError: `{e}`")
-
 async def run_telethon():
     global history_clone
     # Open the durable queue before connecting: event handlers are already
@@ -367,20 +252,8 @@ async def run_telethon():
         
     await client.run_until_disconnected()
 
-async def run_bot():
-    bot_app = build_bot_app()
-    await bot_app.initialize()
-    await bot_app.start()
-    await bot_app.updater.start_polling()
-    try:
-        await asyncio.Event().wait()
-    finally:
-        await bot_app.updater.stop()
-        await bot_app.stop()
-        await bot_app.shutdown()
-
 async def drain_inflight(timeout: float = SHUTDOWN_DRAIN_SECONDS):
-    """Let running copies and order placement finish before disconnecting."""
+    """Let running copies finish before disconnecting."""
     deadline = asyncio.get_running_loop().time() + timeout
     while inflight:
         remaining = deadline - asyncio.get_running_loop().time()
@@ -393,9 +266,8 @@ async def supervise(*coros):
     """Run until SIGTERM/SIGINT or until any service ends, then stop cleanly.
 
     A service ending on its own is a failure: exit non-zero so the container is
-    restarted instead of lingering with only half of the worker alive.
+    restarted instead of lingering without a Telegram connection.
     """
-    global shutting_down
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -405,7 +277,6 @@ async def supervise(*coros):
     services = [asyncio.create_task(coro) for coro in coros]
     done, _ = await asyncio.wait([stop_task, *services], return_when=asyncio.FIRST_COMPLETED)
 
-    shutting_down = True
     READY_FILE.unlink(missing_ok=True)
     log.info("Shutting down; waiting for %s in-flight handler(s)", len(inflight))
     await drain_inflight()
@@ -421,21 +292,9 @@ async def supervise(*coros):
             raise RuntimeError("A worker service stopped unexpectedly")
 
 async def main():
-    log.info("Starting Telethon + Telegram Bot...")
+    log.info("Starting Telethon...")
     READY_FILE.unlink(missing_ok=True)
-    
-    # Verify Binance connection
-    try:
-        balance = await binance.futures_account_balance()
-        log.info("✅ Binance connection verified.")
-        # Attempt to log USDT balance if available
-        usdt_balance = next((b for b in balance if b['asset'] == 'USDT'), None)
-        if usdt_balance:
-            log.info(f"💰 USDT Balance: {usdt_balance['balance']}")
-    except Exception as e:
-        log.error(f"❌ Binance connection failed: {e}")
-
-    await supervise(run_telethon(), run_bot())
+    await supervise(run_telethon())
 
 if __name__ == "__main__":
     asyncio.run(main())

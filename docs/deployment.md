@@ -15,21 +15,19 @@ applies to the cluster.
 `/data/tg.session` is a logged-in Telegram user account. Treat it like a password.
 
 - **One process at a time.** Telegram can revoke a session used from two places,
-  and two workers would each trade the same signal. Hence `replicas: 1` at most
+  and two workers would each post the same signal, which TCE could trade twice. Hence `replicas: 1` at most
   and `Recreate`, never `RollingUpdate`. Compose and K3s must never both run.
 - **It lives only on the `blue-data` volume.** Deleting the PVC or the
   `blue-prod` namespace deletes the login.
 - **`session-guard` runs first.** It stops the rollout if the file is missing,
   corrupt or not logged in, and keeps the last 5 copies in `/data/session-backups`.
 - **The pod is Ready only after Telegram accepts the session.**
-- **SIGTERM drains for up to 45s**, so a deploy does not kill the worker between
-  an entry order and its stop-loss.
+- **SIGTERM drains for up to 45s**, so a deploy does not drop a copy in progress.
 
-Every deploy has a short gap. Signals that arrive during it are not traded.
+Every deploy has a short gap. Signals that arrive during it are not copied, so TCE does not trade them.
 
 ## Before every deploy
 
-- [ ] No signal is being executed, and open positions already have their SL.
 - [ ] `ENABLE_HISTORY_CLONE=false` once the first backfill is finished. Messages
       forwarded live are not recorded in the backfill checkpoint, so restarting
       with it enabled posts them to the destination channels again. With it

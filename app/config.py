@@ -9,10 +9,6 @@ class Settings(BaseModel):
     TG_SESSION: str
     TG_LISTEN_CHAT_ID: str
     TRADING_SOURCE_ID: Optional[str] = None
-
-    TG_BOT_TOKEN: str
-    TG_ADMIN_CHAT_ID: str
-    TG_ORDER_CHAT_ID: Optional[str] = None
     TG_FORWARD_CHAT_ID: Optional[str] = None
     KNOWLEDGE_TARGET_ID: Optional[str] = None
     TRADING_TARGET_ID: Optional[str] = None
@@ -21,8 +17,8 @@ class Settings(BaseModel):
     KNOWLEDGE_KEYWORDS: list[str] = []
     FORWARD_SOURCE_IDS: list[int] = []
     FORWARD_ROUTE_MAP: dict[str, str] = {}
-    TRADE_EXECUTION_SOURCE_IDS: list[int] = []
-    ENABLE_TRADE_EXECUTION: bool = False
+    SIGNAL_SOURCE_IDS: list[int] = []
+    TCE_SIGNAL_TARGET: Optional[str] = None
     HISTORY_CLONE_SOURCE_IDS: list[int] = []
     ENABLE_HISTORY_CLONE: bool = False
     HISTORY_CLONE_MIN_DELAY_SECONDS: float = 2.0
@@ -30,28 +26,12 @@ class Settings(BaseModel):
     HISTORY_CLONE_DB_PATH: str = "/data/history_clone.sqlite3"
     HISTORY_CLONE_DRY_RUN: bool = False
 
-    BINANCE_API_KEY: str
-    BINANCE_API_SECRET: str
-    BINANCE_BASE_URL: str = "https://fapi.binance.com"
-
-    DEFAULT_USDT_PER_TRADE: float = 10.0
-    DEFAULT_LEVERAGE: int = 10
-
-    SYMBOL_MAP: dict[str, str] = {}
-
-    PLACE_TP_ORDERS: bool = True
-    PLACE_SL_ORDER: bool = True
-
-    TP_INDEX: int = 2
-
     LOG_LEVEL: str = "INFO"
 
 def load_settings() -> Settings:
-    symbol_map_raw = os.getenv("SYMBOL_MAP", "{}")
     knowledge_sources_raw = os.getenv("KNOWLEDGE_SOURCE_IDS", "[]")
     forward_sources_raw = os.getenv("FORWARD_SOURCE_IDS", "[]")
     forward_route_map_raw = os.getenv("FORWARD_ROUTE_MAP", "{}")
-    trade_execution_sources_raw = os.getenv("TRADE_EXECUTION_SOURCE_IDS", "[]")
     history_clone_sources_raw = os.getenv("HISTORY_CLONE_SOURCE_IDS", "")
     knowledge_keywords_raw = os.getenv("KNOWLEDGE_KEYWORDS", "")
 
@@ -86,8 +66,6 @@ def load_settings() -> Settings:
         }
     except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
         forward_route_map = {}
-
-    trade_execution_source_ids = parse_chat_ids(trade_execution_sources_raw)
     history_clone_source_ids = (
         parse_chat_ids(history_clone_sources_raw)
         if history_clone_sources_raw.strip()
@@ -106,10 +84,6 @@ def load_settings() -> Settings:
         TG_SESSION=os.getenv("TG_SESSION", "/data/tg.session"),
         TG_LISTEN_CHAT_ID=os.getenv("TG_LISTEN_CHAT_ID", ""),
         TRADING_SOURCE_ID=os.getenv("TRADING_SOURCE_ID") or None,
-
-        TG_BOT_TOKEN=os.getenv("TG_BOT_TOKEN", ""),
-        TG_ADMIN_CHAT_ID=str(os.getenv("TG_ADMIN_CHAT_ID", "")),
-        TG_ORDER_CHAT_ID=os.getenv("TG_ORDER_CHAT_ID") or None,
         TG_FORWARD_CHAT_ID=os.getenv("TG_FORWARD_CHAT_ID") or None,
         KNOWLEDGE_TARGET_ID=os.getenv("KNOWLEDGE_TARGET_ID") or None,
         TRADING_TARGET_ID=os.getenv("TRADING_TARGET_ID") or None,
@@ -118,28 +92,14 @@ def load_settings() -> Settings:
         KNOWLEDGE_KEYWORDS=knowledge_keywords,
         FORWARD_SOURCE_IDS=forward_source_ids,
         FORWARD_ROUTE_MAP=forward_route_map,
-        TRADE_EXECUTION_SOURCE_IDS=trade_execution_source_ids,
-        ENABLE_TRADE_EXECUTION=os.getenv("ENABLE_TRADE_EXECUTION", "false").strip().lower() == "true",
+        SIGNAL_SOURCE_IDS=parse_chat_ids(os.getenv("SIGNAL_SOURCE_IDS", "")),
+        TCE_SIGNAL_TARGET=os.getenv("TCE_SIGNAL_TARGET", "").strip() or None,
         HISTORY_CLONE_SOURCE_IDS=history_clone_source_ids,
         ENABLE_HISTORY_CLONE=os.getenv("ENABLE_HISTORY_CLONE", "false").strip().lower() == "true",
         HISTORY_CLONE_MIN_DELAY_SECONDS=float(os.getenv("HISTORY_CLONE_MIN_DELAY_SECONDS", "2")),
         HISTORY_CLONE_MAX_DELAY_SECONDS=float(os.getenv("HISTORY_CLONE_MAX_DELAY_SECONDS", "4")),
         HISTORY_CLONE_DB_PATH=os.getenv("HISTORY_CLONE_DB_PATH", "/data/history_clone.sqlite3"),
         HISTORY_CLONE_DRY_RUN=os.getenv("HISTORY_CLONE_DRY_RUN", "false").strip().lower() == "true",
-
-        BINANCE_API_KEY=os.getenv("BINANCE_API_KEY", ""),
-        BINANCE_API_SECRET=os.getenv("BINANCE_API_SECRET", ""),
-        BINANCE_BASE_URL=os.getenv("BINANCE_BASE_URL", "https://fapi.binance.com"),
-
-        DEFAULT_USDT_PER_TRADE=float(os.getenv("DEFAULT_USDT_PER_TRADE", "10")),
-        DEFAULT_LEVERAGE=int(os.getenv("DEFAULT_LEVERAGE", "10")),
-
-        SYMBOL_MAP=json.loads(symbol_map_raw),
-
-        PLACE_TP_ORDERS=os.getenv("PLACE_TP_ORDERS", "true").lower() == "true",
-        PLACE_SL_ORDER=os.getenv("PLACE_SL_ORDER", "true").lower() == "true",
-
-        TP_INDEX=int(os.getenv("TP_INDEX", "2")),
 
         LOG_LEVEL=os.getenv("LOG_LEVEL", "INFO"),
     )
