@@ -1,12 +1,11 @@
 import argparse
+import os
 import sys
 from pathlib import Path
 
-import anthropic
-
 from rag import evaluate
 from rag.components.embedder import FastEmbedder
-from rag.components.generator import ClaudeGenerator, GenerationError
+from rag.components.generator import GeminiGenerator, GenerationError
 from rag.components.loader import TelegramExportLoader
 from rag.pipeline import SEARCH_LIMIT, default_retriever, index_pipeline, open_store, rag_pipeline
 from rag.types import Answer
@@ -30,7 +29,7 @@ def main() -> int:
     search.add_argument("question")
     ask = commands.add_parser("ask", help="answer with sources; without a question, ask repeatedly")
     ask.add_argument("question", nargs="?")
-    ask.add_argument("--model", default="claude-opus-5-6")
+    ask.add_argument("--model", default="gemini-helium")
     commands.add_parser("eval", help="measure search on rag/eval/retrieval.jsonl")
     args = parser.parse_args()
 
@@ -53,7 +52,10 @@ def main() -> int:
         for name, value in evaluate.evaluate(default_retriever(store, embedder), evaluate.load_questions()).items():
             print(f"{name}: {value:.2f}" if isinstance(value, float) else f"{name}: {value}")
     else:
-        pipeline = rag_pipeline(store, embedder, ClaudeGenerator(args.model))
+        if not (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")):
+            print("Set GEMINI_API_KEY to ask questions. search and eval work without it.", file=sys.stderr)
+            return 1
+        pipeline = rag_pipeline(store, embedder, GeminiGenerator(args.model))
         try:
             if args.question:
                 show(pipeline.ask(args.question))
@@ -64,24 +66,6 @@ def main() -> int:
             print()
         except GenerationError as exc:
             print(exc, file=sys.stderr)
-            return 1
-        except TypeError as exc:
-            # How the SDK reports that no credentials are set at all.
-            if "authentication" not in str(exc):
-                raise
-            print("No Claude credentials. Set ANTHROPIC_API_KEY.", file=sys.stderr)
-            return 1
-        except anthropic.AuthenticationError:
-            print("Claude rejected the credentials. Check ANTHROPIC_API_KEY.", file=sys.stderr)
-            return 1
-        except anthropic.RateLimitError:
-            print("Claude's rate limit was reached. Try again later.", file=sys.stderr)
-            return 1
-        except anthropic.APIStatusError as exc:
-            print(f"Claude returned an error ({exc.status_code}): {exc.message}", file=sys.stderr)
-            return 1
-        except anthropic.APIConnectionError:
-            print("Could not reach Claude. Check the network connection.", file=sys.stderr)
             return 1
     return 0
 

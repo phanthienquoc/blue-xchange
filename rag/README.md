@@ -18,7 +18,7 @@ python -m venv .venv-rag && .venv-rag/bin/pip install -r rag/requirements.txt
 .venv-rag/bin/python -m rag ask "Lạm phát tăng thì vàng có tăng không?"
 ```
 
-The first run downloads the embedding model (about 500 MB). `ask` needs `ANTHROPIC_API_KEY` in the
+The first run downloads the embedding model (about 500 MB). `ask` needs `GEMINI_API_KEY` in the
 environment; `index`, `search` and `eval` need no key. Indexing 7,505 posts takes about a minute on
 4 CPU cores. Running `index` on a newer export only embeds what changed.
 
@@ -41,7 +41,7 @@ Each one has an interface in `types.py` and is chosen in `pipeline.py`, so it ca
 | Store | `SqliteStore` | One file. At this size a full vector scan takes milliseconds, so no vector database. |
 | Retriever | `HybridRetriever` | Keywords find names and numbers, vectors find other wording. Merged by rank. |
 | ContextBuilder | `NeighbourContext` | Adds 1 post before and 2 after, since thoughts continue across posts. |
-| Generator | `ClaudeGenerator` | Citations come from the API, so a source is always a post that was really sent. |
+| Generator | `GeminiGenerator` (`gemini-helium`) | Names the posts behind each statement. Ids that were not sent are dropped, so a link always leads to a post the model read. |
 
 ## Search quality
 
@@ -68,4 +68,5 @@ misses something it should have found. Answer quality is not measured yet.
 
 - Posts were copied into the channel in bulk, so their dates are not when they were written.
 - Answers report one author's opinions. They are not investment or medical advice.
-- `ask` sends the question and the posts it found to Anthropic.
+- `ask` sends the question and the posts it found to Google. On the free tier Google may use them to improve its products.
+- A listed source was read by the model, but whether it supports the statement is for the reader to check.

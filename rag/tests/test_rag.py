@@ -1,7 +1,6 @@
 import json
 import tempfile
 import unittest
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,7 +8,7 @@ import numpy as np
 
 from rag.components.chunker import PostChunker
 from rag.components.context import NeighbourContext
-from rag.components.generator import NO_CONTEXT, ClaudeGenerator, GenerationError
+from rag.components.generator import NO_CONTEXT, GeminiGenerator, GenerationError
 from rag.components.loader import TelegramExportLoader
 from rag.components.retrievers import HybridRetriever, KeywordRetriever, VectorRetriever
 from rag.components.store import SqliteStore, words
@@ -118,51 +117,44 @@ class ComponentTest(unittest.TestCase):
         self.assertEqual([(p.posts[0].id, p.posts[-1].id) for p in passages], [(14, 17), (2, 6)])
 
 
-class FakeClaude:
-    def __init__(self, stop_reason="end_turn"):
+class FakeGemini:
+    def __init__(self, statements=(), status="completed", text=None):
         self.requests = []
-        text = lambda text, *documents: SimpleNamespace(
-            type="text", text=text, citations=[SimpleNamespace(document_index=i, start_block_index=0, end_block_index=1) for i in documents] or None
+        self.reply = SimpleNamespace(
+            status=status, usage=None, output_text=text if text is not None else json.dumps({"statements": statements})
         )
-        self.message = SimpleNamespace(
-            stop_reason=stop_reason, model="m", usage=SimpleNamespace(input_tokens=1, output_tokens=2),
-            content=[SimpleNamespace(type="thinking"), text("Một", 1, 1), text(". "), text("Hai", 0, 1)],
-        )
-        self.beta = SimpleNamespace(messages=SimpleNamespace(stream=self.stream))
+        self.interactions = SimpleNamespace(create=self.create)
 
-    @contextmanager
-    def stream(self, **request):
+    def create(self, **request):
         self.requests.append(request)
-        yield SimpleNamespace(get_final_message=lambda: self.message)
+        return self.reply
 
 
 class GeneratorTest(unittest.TestCase):
     passages = [Passage((Post(1, "d", "a"),)), Passage((Post(5, "d", "b"), Post(6, "d", "c")))]
 
-    def test_citations_become_numbered_sources(self):
-        answer = ClaudeGenerator(client=FakeClaude()).answer("q", self.passages)
-        self.assertEqual(answer.text, "Một[1]. Hai[2][1]")
-        self.assertEqual([source.id for source in answer.sources], [5, 1])
+    def test_sources_are_numbered_and_unknown_ids_dropped(self):
+        client = FakeGemini([{"text": "Một.", "sources": [6, 6, 999]}, {"text": "Hai.", "sources": [1, 6]}, {"text": "Ba.", "sources": []}])
+        answer = GeminiGenerator(client=client).answer("q", self.passages)
+        self.assertEqual(answer.text, "Một.[1] Hai.[2][1] Ba.")
+        self.assertEqual([source.id for source in answer.sources], [6, 1])
 
     def test_no_passages_means_no_model_call(self):
-        client = FakeClaude()
-        self.assertEqual(ClaudeGenerator(client=client).answer("q", []).text, NO_CONTEXT)
+        client = FakeGemini()
+        self.assertEqual(GeminiGenerator(client=client).answer("q", []).text, NO_CONTEXT)
         self.assertEqual(client.requests, [])
 
-    def test_refusal_or_cut_off_is_an_error(self):
-        for reason in ("refusal", "max_tokens"):
+    def test_cut_off_or_malformed_reply_is_an_error(self):
+        for client in (FakeGemini(status="incomplete"), FakeGemini(text="{"), FakeGemini(text="")):
             with self.assertRaises(GenerationError):
-                ClaudeGenerator(client=FakeClaude(reason)).answer("q", self.passages)
+                GeminiGenerator(client=client).answer("q", self.passages)
 
-    def test_whole_pipeline_sends_the_right_post(self):
+    def test_whole_pipeline_sends_the_right_post_and_stores_nothing(self):
         store, embedder = indexed()
-        client = FakeClaude()
-        client.message.content = []
-        pipeline = rag_pipeline(store, embedder, ClaudeGenerator(client=client))
-        pipeline.ask("tồn kho nhà đất")
-        content = client.requests[0]["messages"][0]["content"]
-        self.assertIn(POSTS[2].text, [block["text"] for block in content[0]["source"]["content"]])
-        self.assertEqual(content[-1]["text"], "tồn kho nhà đất")
+        client = FakeGemini()
+        rag_pipeline(store, embedder, GeminiGenerator(client=client)).ask("tồn kho nhà đất")
+        self.assertIn(f"[3] {POSTS[2].text}", client.requests[0]["input"])
+        self.assertIs(client.requests[0]["store"], False)
 
 
 class EvaluateTest(unittest.TestCase):
