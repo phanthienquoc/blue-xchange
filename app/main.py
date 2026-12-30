@@ -1,9 +1,11 @@
 import asyncio
 import os
 import signal
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from telethon import TelegramClient, events
+from telethon.tl.types import MessageMediaWebPage
 
 from app.config import load_settings
 from app.logger import setup_logger
@@ -26,6 +28,8 @@ SHUTDOWN_DRAIN_SECONDS = 45
 
 # TCE refuses signals older than 10 minutes, but it sees the time of our message.
 MAX_SIGNAL_AGE_SECONDS = 300
+# Posts already looked at, so none is sent twice.
+relayed: deque[tuple[int, int]] = deque(maxlen=500)
 
 # Copies that must finish before the process exits, so a deploy drops none.
 inflight: set[asyncio.Task] = set()
@@ -147,7 +151,10 @@ async def forward_all_messages(event):
                     )
                     return
         elif text:
-            await client.send_message(to_id, text, formatting_entities=entities)
+            copy = await client.send_message(to_id, text, formatting_entities=entities)
+            # Telethon raises no event for our own copies, so a signal channel that is
+            # also a copy destination is read here.
+            await relay_signal(to_id, copy.id, event.message)
         else:
             log.info(
                 "Forward skipped: unsupported/empty message source_id=%s message_id=%s",
@@ -170,34 +177,50 @@ async def forward_all_messages(event):
             getattr(event.message, "id", None),
         )
 
-@client.on(events.NewMessage(incoming=True))
-async def relay_signal(event):
-    """Send new gold signals from the chosen channels to TCE, which trades them.
+def is_backfill_destination(chat_id: int) -> bool:
+    return bool(history_clone) and any(
+        int(destination) == chat_id and history_clone.should_buffer(int(source_id))
+        for source_id, destination in settings.FORWARD_ROUTE_MAP.items()
+    )
 
-    Works on live posts only: history backfill never reaches this handler, so an
-    old signal cannot be traded.
-    """
-    target = settings.TCE_SIGNAL_TARGET
-    if not target or event.chat_id not in settings.SIGNAL_SOURCE_IDS:
+
+# Without a direction filter: posts from another device of this account count too.
+@client.on(events.NewMessage())
+async def on_signal_post(event):
+    # A running backfill posts old signals as new messages.
+    if event.chat_id in settings.SIGNAL_SOURCE_IDS and is_backfill_destination(event.chat_id):
+        log.info("SIGNAL_SKIPPED source_id=%s message_id=%s reason=backfill", event.chat_id, event.message.id)
         return
+    await relay_signal(event.chat_id, event.message.id, event.message)
+
+async def relay_signal(chat_id: int, message_id: int, message):
+    """Send a new gold signal from a chosen channel to TCE, which trades it."""
+    target = settings.TCE_SIGNAL_TARGET
+    if not target or chat_id not in settings.SIGNAL_SOURCE_IDS:
+        return
+    if (chat_id, message_id) in relayed:
+        return
+    relayed.append((chat_id, message_id))
     track_inflight()
-    message_id = event.message.id
     try:
-        if event.message.is_reply:
+        # Text only. A link preview is still a text message.
+        if message.media and not isinstance(message.media, MessageMediaWebPage):
+            raise NotASignal("not a text message")
+        if message.is_reply:
             raise NotASignal("reply to an earlier post")
-        age = (datetime.now(timezone.utc) - event.message.date).total_seconds()
+        age = (datetime.now(timezone.utc) - message.date).total_seconds()
         if age > MAX_SIGNAL_AGE_SECONDS:
             raise NotASignal(f"{age:.0f}s old")
-        signal_text = to_tce_signal(event.raw_text or "")
+        signal_text = to_tce_signal(message.message or "")
     except NotASignal as reason:
-        log.info("SIGNAL_SKIPPED source_id=%s message_id=%s reason=%s", event.chat_id, message_id, reason)
+        log.info("SIGNAL_SKIPPED source_id=%s message_id=%s reason=%s", chat_id, message_id, reason)
         return
     try:
         # Not retried: a second copy could become a second order.
         await client.send_message(int(target) if target.lstrip("-").isdigit() else target, signal_text)
-        log.info("SIGNAL_SENT_TO_TCE source_id=%s message_id=%s signal=%r", event.chat_id, message_id, signal_text)
+        log.info("SIGNAL_SENT_TO_TCE source_id=%s message_id=%s signal=%r", chat_id, message_id, signal_text)
     except Exception:
-        log.exception("SIGNAL_SEND_FAILED source_id=%s message_id=%s", event.chat_id, message_id)
+        log.exception("SIGNAL_SEND_FAILED source_id=%s message_id=%s", chat_id, message_id)
 
 async def notify_startup_targets():
     """Notify all routing target chats that the app has started."""
